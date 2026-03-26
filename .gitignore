@@ -1,0 +1,57 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+
+# Environment / Secrets
+.env
+
+# Node
+node_modules/
+frontend/node_modules/
+dashboard-react/node_modules/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Pytest
+.pytest_cache/
+
+# Backups (enthalten DB-Snapshots)
+backups/
+
+# Uploads (Nutzer-Fotos)
+uploads/
+
+# SQLite WAL files
+*.db-shm
+*.db-wal
+
+# Build artifacts
+dashboard-react/dist/
+
+# Datenkorrektur (temporäre Arbeitsdaten, Backup-DBs, Excel-Exporte)
+data/Datenkorrektur/
+
+# Archive
+archive/
+
+# Temporäre Excel-Dateien im Root
+*.xlsx
+
+# Claude settings (lokal)
+.claude/settings.local.json
