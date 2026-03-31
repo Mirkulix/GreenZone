@@ -1,7 +1,6 @@
 import { useState } from 'react'
 
 export default function Header({ workerName, setWorkerName, checkedCount, totalTasks, hasProperty, hasCustomer, onLogout }) {
-  const [showInput, setShowInput] = useState(false)
   const [showMenu, setShowMenu] = useState(false)
   const initials = workerName ? workerName.split(' ').map(n => n[0]).join('').toUpperCase().slice(0, 2) : '??'
 
@@ -36,29 +35,15 @@ export default function Header({ workerName, setWorkerName, checkedCount, totalT
           {showMenu && (
             <div className="worker-menu">
               <div className="worker-menu-name">{workerName}</div>
-              <button className="worker-menu-item" onClick={() => { setShowInput(!showInput); setShowMenu(false) }}>
-                ✏️ Name aendern
-              </button>
               {onLogout && (
                 <button className="worker-menu-item worker-menu-logout" onClick={() => { onLogout(); setShowMenu(false) }}>
-                  🚪 Abmelden
+                  Abmelden
                 </button>
               )}
             </div>
           )}
         </div>
       </div>
-
-      {showInput && (
-        <input
-          type="text"
-          className="w-full p-3 mb-3 rounded-xl border border-white/10 bg-white/5 text-white outline-none focus:border-emerald-500/50 focus:bg-white/8 transition-all text-sm placeholder-slate-500"
-          placeholder="Dein Name eingeben..."
-          value={workerName}
-          onChange={(e) => setWorkerName(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter' && workerName.trim()) setShowInput(false) }}
-        />
-      )}
 
       {/* Status bar */}
       <div className="flex items-center gap-3">

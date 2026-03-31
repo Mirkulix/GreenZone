@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { api } from '../api'
 
-const SUB_TABS = ['SMTP', 'Vorlagen', 'Mitarbeiter', 'Historie', 'Test-Mail']
+const SUB_TABS = ['SMTP', 'OAuth2', 'Vorlagen', 'Mitarbeiter', 'Historie', 'Test-Mail']
 const ARBEITEN_OPTIONS = ['Gehoelzschnitt', 'Heckenschnitt', 'Rasenmähen', 'Laub', 'Krauten']
 
 const EMPTY_VORLAGE = { name: '', betreff: '', text_body: '', kategorie: '', ist_standard: false }
@@ -21,6 +21,7 @@ export default function TabMail() {
       </div>
 
       {sub === 'SMTP' && <SubSmtp />}
+      {sub === 'OAuth2' && <SubOAuth />}
       {sub === 'Vorlagen' && <SubVorlagen />}
       {sub === 'Mitarbeiter' && <SubMitarbeiter />}
       {sub === 'Historie' && <SubHistorie />}
@@ -165,6 +166,231 @@ function SubSmtp() {
     </div>
   )
 }
+
+/* ── OAuth2 ─────────────────────────────────────────── */
+function SubOAuth() {
+  const [cfg, setCfg] = useState({ client_id: '', tenant_id: '', client_secret_id: '', client_secret: '', user_email: '' })
+  const [status, setStatus] = useState(null)
+  const [alert, setAlert] = useState(null)
+  const [saving, setSaving] = useState(false)
+
+  // Device Code Flow State
+  const [flow, setFlow] = useState(null)
+  const [polling, setPolling] = useState(false)
+
+  useEffect(() => {
+    api.getOAuthConfig().then(data => {
+      if (data.configured) {
+        setCfg(prev => ({
+          ...prev,
+          client_id: data.client_id || '',
+          tenant_id: data.tenant_id || '',
+          client_secret_id: data.client_secret_id || '',
+          user_email: data.user_email || '',
+          client_secret: data.has_secret ? '••••••••••••••••' : '',
+        }))
+      }
+    }).catch(() => {})
+    api.getOAuthStatus().then(setStatus).catch(() => {})
+  }, [])
+
+  const field = (key, val) => setCfg(prev => ({ ...prev, [key]: val }))
+
+  const save = async () => {
+    if (!cfg.client_id.trim() || !cfg.tenant_id.trim()) {
+      setAlert({ type: 'error', msg: 'Anwendungs-ID und Verzeichnis-ID sind erforderlich.' })
+      return
+    }
+    setSaving(true)
+    try {
+      const payload = {
+        client_id: cfg.client_id.trim(),
+        tenant_id: cfg.tenant_id.trim(),
+        client_secret_id: cfg.client_secret_id.trim(),
+        user_email: cfg.user_email.trim(),
+      }
+      // Nur Secret senden wenn es geändert wurde (nicht die Punkte)
+      if (cfg.client_secret && !cfg.client_secret.startsWith('••')) {
+        payload.client_secret = cfg.client_secret.trim()
+      }
+      const r = await api.saveOAuthConfig(payload)
+      setAlert({ type: 'success', msg: r.message })
+      api.getOAuthStatus().then(setStatus)
+    } catch (e) {
+      setAlert({ type: 'error', msg: e.message })
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const startLogin = async () => {
+    setAlert(null)
+    try {
+      const r = await api.startOAuth()
+      setFlow(r)
+      setAlert({ type: 'success', msg: `Bitte öffnen Sie ${r.verification_uri} und geben Sie den Code ein: ${r.user_code}` })
+      // Auto-Polling starten
+      pollFlow(r.flow_id)
+    } catch (e) {
+      setAlert({ type: 'error', msg: e.message })
+    }
+  }
+
+  const pollFlow = async (flowId) => {
+    setPolling(true)
+    let attempts = 0
+    const maxAttempts = 60 // 5 Minuten bei 5s Intervall
+    const interval = setInterval(async () => {
+      attempts++
+      try {
+        const r = await api.pollOAuth(flowId)
+        if (r.status === 'success') {
+          clearInterval(interval)
+          setPolling(false)
+          setFlow(null)
+          setAlert({ type: 'success', msg: `Verbunden als ${r.user_email || r.user_name || 'Microsoft-Konto'}` })
+          api.getOAuthStatus().then(setStatus)
+        } else if (r.status === 'expired' || r.status === 'error') {
+          clearInterval(interval)
+          setPolling(false)
+          setAlert({ type: 'error', msg: r.detail || r.message || 'Anmeldung fehlgeschlagen.' })
+        }
+        // "pending" → weiter warten
+      } catch (e) {
+        clearInterval(interval)
+        setPolling(false)
+        setAlert({ type: 'error', msg: e.message })
+      }
+      if (attempts >= maxAttempts) {
+        clearInterval(interval)
+        setPolling(false)
+        setAlert({ type: 'error', msg: 'Zeitüberschreitung. Bitte erneut versuchen.' })
+      }
+    }, 5000)
+  }
+
+  const disconnect = async () => {
+    if (!window.confirm('OAuth-Verbindung wirklich trennen?')) return
+    try {
+      await api.disconnectOAuth()
+      setStatus(null)
+      setAlert({ type: 'success', msg: 'OAuth-Verbindung getrennt.' })
+    } catch (e) {
+      setAlert({ type: 'error', msg: e.message })
+    }
+  }
+
+  return (
+    <div>
+      {alert && (
+        <div className={`alert ${alert.type === 'success' ? 'alert-success' : 'alert-error'}`}>
+          {alert.msg}
+        </div>
+      )}
+
+      {/* Status */}
+      {status && (
+        <div className="card" style={{ marginBottom: 16 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span style={{
+              width: 10, height: 10, borderRadius: '50%', display: 'inline-block',
+              background: status.connected ? '#10b981' : '#ef4444',
+            }} />
+            <strong>{status.connected ? 'Verbunden' : 'Nicht verbunden'}</strong>
+            {status.user_email && <span style={{ color: '#9ca3af' }}>— {status.user_email}</span>}
+          </div>
+          {status.connected && (
+            <div style={{ marginTop: 8, display: 'flex', gap: 8 }}>
+              <span style={{ fontSize: '0.85rem', color: '#9ca3af' }}>
+                Token gültig bis: {status.token_expiry || '—'}
+              </span>
+              <button className="btn btn-danger" style={{ padding: '2px 10px', fontSize: '0.8rem' }} onClick={disconnect}>
+                Trennen
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Azure App Credentials */}
+      <h3>Microsoft Azure App-Registrierung</h3>
+      <p style={{ color: '#9ca3af', fontSize: '0.85rem', marginBottom: 16 }}>
+        Tragen Sie hier die Daten Ihrer Azure App-Registrierung ein (Azure Portal &gt; App-Registrierungen).
+      </p>
+
+      <div className="form-row">
+        <div className="form-group">
+          <label className="form-label">Anwendungs-ID (Client ID)</label>
+          <input className="form-input" value={cfg.client_id} onChange={e => field('client_id', e.target.value)}
+            placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" />
+        </div>
+        <div className="form-group">
+          <label className="form-label">Verzeichnis-ID (Tenant ID)</label>
+          <input className="form-input" value={cfg.tenant_id} onChange={e => field('tenant_id', e.target.value)}
+            placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" />
+        </div>
+      </div>
+
+      <div className="form-row">
+        <div className="form-group">
+          <label className="form-label">Geheimnis-ID (Secret ID)</label>
+          <input className="form-input" value={cfg.client_secret_id}
+            onChange={e => field('client_secret_id', e.target.value)}
+            placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" />
+        </div>
+        <div className="form-group">
+          <label className="form-label">Geheimnis-Wert (Client Secret Value)</label>
+          <input className="form-input" type="password" value={cfg.client_secret}
+            onChange={e => field('client_secret', e.target.value)}
+            placeholder="Client Secret eingeben" />
+        </div>
+      </div>
+
+      <div className="form-row">
+        <div className="form-group">
+          <label className="form-label">Absender E-Mail</label>
+          <input className="form-input" type="email" value={cfg.user_email}
+            onChange={e => field('user_email', e.target.value)}
+            placeholder="user@firma.onmicrosoft.com" />
+        </div>
+      </div>
+
+      <div className="form-row" style={{ marginBottom: 24 }}>
+        <button className="btn btn-primary" onClick={save} disabled={saving}>
+          {saving ? 'Wird gespeichert...' : 'Konfiguration speichern'}
+        </button>
+      </div>
+
+      {/* Anmeldung starten */}
+      <h3>Microsoft-Anmeldung</h3>
+      <p style={{ color: '#9ca3af', fontSize: '0.85rem', marginBottom: 12 }}>
+        Nach dem Speichern der Konfiguration können Sie sich hier mit Ihrem Microsoft-Konto anmelden.
+      </p>
+
+      {flow && (
+        <div className="card" style={{ marginBottom: 12, textAlign: 'center' }}>
+          <p style={{ fontSize: '1.1rem', marginBottom: 8 }}>
+            Code: <strong style={{ fontSize: '1.5rem', letterSpacing: 2, color: '#10b981' }}>{flow.user_code}</strong>
+          </p>
+          <p style={{ fontSize: '0.85rem', color: '#9ca3af' }}>
+            Öffnen Sie <a href={flow.verification_uri_complete} target="_blank" rel="noopener noreferrer"
+              style={{ color: '#60a5fa' }}>{flow.verification_uri}</a> und geben Sie den Code ein.
+          </p>
+          {polling && (
+            <p style={{ marginTop: 8, color: '#fbbf24', fontSize: '0.85rem' }}>
+              Warte auf Anmeldung...
+            </p>
+          )}
+        </div>
+      )}
+
+      <button className="btn btn-secondary" onClick={startLogin} disabled={polling || !(status?.configured || cfg.client_id)}>
+        {polling ? 'Warte auf Anmeldung...' : 'Anmeldung starten (Device Code)'}
+      </button>
+    </div>
+  )
+}
+
 
 /* ── Vorlagen ────────────────────────────────────────── */
 function SubVorlagen() {

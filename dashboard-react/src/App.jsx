@@ -9,14 +9,25 @@ import {
   Phone,
   MapPin,
   User,
+  QrCode,
+  LogOut,
+  Activity,
+  TrendingUp,
+  HelpCircle,
 } from 'lucide-react'
 import { api } from './api.js'
+import LoginPage from './LoginPage.jsx'
 import TabUebersicht from './tabs/TabUebersicht.jsx'
 import TabStatistik from './tabs/TabStatistik.jsx'
 import TabProtokolle from './tabs/TabProtokolle.jsx'
 import TabDatenbank from './tabs/TabDatenbank.jsx'
 import TabMail from './tabs/TabMail.jsx'
 import TabBackup from './tabs/TabBackup.jsx'
+import TabQRCode from './tabs/TabQRCode.jsx'
+import TabMonitoring from './tabs/TabMonitoring.jsx'
+import TabControlling from './tabs/TabControlling.jsx'
+import TabKarte from './tabs/TabKarte.jsx'
+import TabHilfe from './tabs/TabHilfe.jsx'
 
 const TABS = [
   { key: 'uebersicht', label: 'Übersicht', icon: LayoutDashboard },
@@ -25,9 +36,16 @@ const TABS = [
   { key: 'datenbank', label: 'Datenbank', icon: Database },
   { key: 'mail', label: 'Mail-Verwaltung', icon: Mail },
   { key: 'backup', label: 'Backup', icon: HardDrive },
+  { key: 'qrcode', label: 'QR-Codes', icon: QrCode },
+  { key: 'karte', label: 'Karte', icon: MapPin },
+  { key: 'controlling', label: 'Controlling', icon: TrendingUp },
+  { key: 'monitoring', label: 'Monitoring', icon: Activity },
+  { key: 'hilfe', label: 'Hilfe', icon: HelpCircle },
 ]
 
 export default function App() {
+  const [isAuthenticated, setIsAuthenticated] = useState(false)
+  const [authChecking, setAuthChecking] = useState(true)
   const [activeTab, setActiveTab] = useState('uebersicht')
   const [customers, setCustomers] = useState([])
   const [properties, setProperties] = useState([])
@@ -35,14 +53,45 @@ export default function App() {
   const [selectedKunde, setSelectedKunde] = useState(null)
   const [selectedLiegenschaft, setSelectedLiegenschaft] = useState(null)
 
+  // Session prüfen beim Laden (inkl. QR-Token-Login)
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    const qrToken = params.get('token')
+
+    // QR-Code Dashboard-Token → automatisch einloggen
+    if (qrToken) {
+      api.tokenLogin(qrToken)
+        .then(data => {
+          sessionStorage.setItem('dashboard_token', data.token)
+          setIsAuthenticated(true)
+          window.history.replaceState({}, '', window.location.pathname)
+        })
+        .catch(() => {
+          // Ungültiger Token, normal weiter zur Login-Seite
+        })
+        .finally(() => setAuthChecking(false))
+      return
+    }
+
+    // Bestehende Session prüfen
+    const token = sessionStorage.getItem('dashboard_token')
+    if (!token) {
+      setAuthChecking(false)
+      return
+    }
+    api.verifyToken()
+      .then(() => setIsAuthenticated(true))
+      .catch(() => sessionStorage.removeItem('dashboard_token'))
+      .finally(() => setAuthChecking(false))
+  }, [])
+
+  useEffect(() => {
+    if (!isAuthenticated) return
     api.getCustomers().then((data) => {
       setCustomers(data)
-      if (data.length > 0) {
-        setSelectedKunde(data[0].id)
-      }
+      // Kein automatisches Auswählen — Dashboard-Übersicht zuerst zeigen
     }).catch(() => {})
-  }, [])
+  }, [isAuthenticated])
 
   useEffect(() => {
     if (!selectedKunde) {
@@ -51,26 +100,34 @@ export default function App() {
       setSelectedLiegenschaft(null)
       return
     }
-    api.getProperties(selectedKunde).then((data) => {
+    const kundeId = selectedKunde?.id || selectedKunde?.kunde_id
+    if (!kundeId) return
+    api.getProperties(kundeId).then((data) => {
       setProperties(data)
-      if (data.length > 0) {
-        setSelectedLiegenschaft(data[0].id)
-      } else {
-        setSelectedLiegenschaft(null)
-      }
+      // Keine automatische Liegenschaft-Auswahl
+      setSelectedLiegenschaft(null)
     }).catch(() => setProperties([]))
 
-    api.getContacts(selectedKunde).then(setContacts).catch(() => setContacts([]))
+    if (kundeId) api.getContacts(kundeId).then(setContacts).catch(() => setContacts([]))
   }, [selectedKunde])
+
+  function handleLogout() {
+    sessionStorage.removeItem('dashboard_token')
+    setIsAuthenticated(false)
+  }
 
   function handleKundeChange(e) {
     const id = e.target.value ? Number(e.target.value) : null
-    setSelectedKunde(id)
+    if (!id) { setSelectedKunde(null); return }
+    const kunde = customers.find(c => c.id === id)
+    setSelectedKunde(kunde || null)
   }
 
   function handleLiegenschaftChange(e) {
     const id = e.target.value ? Number(e.target.value) : null
-    setSelectedLiegenschaft(id)
+    if (!id) { setSelectedLiegenschaft(null); return }
+    const prop = properties.find(p => (p.id || p.liegenschaft_id) === id)
+    setSelectedLiegenschaft(prop || null)
   }
 
   function renderTab() {
@@ -88,9 +145,31 @@ export default function App() {
         return <TabMail {...ctx} />
       case 'backup':
         return <TabBackup {...ctx} />
+      case 'qrcode':
+        return <TabQRCode />
+      case 'karte':
+        return <TabKarte />
+      case 'controlling':
+        return <TabControlling />
+      case 'monitoring':
+        return <TabMonitoring />
+      case 'hilfe':
+        return <TabHilfe />
       default:
         return null
     }
+  }
+
+  if (authChecking) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#111827', color: '#9ca3af' }}>
+        Laden...
+      </div>
+    )
+  }
+
+  if (!isAuthenticated) {
+    return <LoginPage onLogin={() => setIsAuthenticated(true)} />
   }
 
   return (
@@ -107,10 +186,10 @@ export default function App() {
           <div className="sidebar-label">Kunde</div>
           <select
             className="sidebar-select"
-            value={selectedKunde ?? ''}
+            value={selectedKunde?.id ?? ''}
             onChange={handleKundeChange}
           >
-            <option value="">— Kunde wählen —</option>
+            <option value="">— Alle Kunden —</option>
             {customers.map((c) => (
               <option key={c.id} value={c.id}>{c.name}</option>
             ))}
@@ -121,12 +200,13 @@ export default function App() {
           <div className="sidebar-label">Liegenschaft</div>
           <select
             className="sidebar-select"
-            value={selectedLiegenschaft ?? ''}
+            value={selectedLiegenschaft?.id ?? selectedLiegenschaft?.liegenschaft_id ?? ''}
             onChange={handleLiegenschaftChange}
+            disabled={!selectedKunde}
           >
-            <option value="">— Liegenschaft wählen —</option>
+            <option value="">— Alle Liegenschaften —</option>
             {properties.map((p) => (
-              <option key={p.id} value={p.id}>{p.name}</option>
+              <option key={p.id || p.liegenschaft_id} value={p.id || p.liegenschaft_id}>{p.name || p.belegenheit || p.liegenschaft || '-'}</option>
             ))}
           </select>
         </div>
@@ -165,6 +245,31 @@ export default function App() {
               {c.rolle && <span className="role">{c.rolle}</span>}
             </div>
           ))}
+        </div>
+
+        <div style={{ flex: 1 }} />
+
+        <div className="sidebar-section" style={{ paddingBottom: '1rem' }}>
+          <button
+            onClick={handleLogout}
+            style={{
+              width: '100%',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 6,
+              padding: '0.5rem',
+              borderRadius: 6,
+              border: '1px solid #374151',
+              background: 'transparent',
+              color: '#9ca3af',
+              cursor: 'pointer',
+              fontSize: '0.85rem',
+            }}
+          >
+            <LogOut size={14} />
+            Abmelden
+          </button>
         </div>
       </aside>
 

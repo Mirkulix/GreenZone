@@ -190,10 +190,10 @@ Gartenpflege/
 Der API-Key wird in der `.env` Datei definiert und automatisch von allen Frontends mitgesendet:
 
 ```env
-API_KEY=_e5UbYEqjSrcVhJsisG61weptwVD8eBMLx-vPf42OVY
+API_KEY=<dein-sicherer-api-key>
 ```
 
-Alle Frontend-Apps nutzen einen **globalen Fetch-Wrapper** in `main.jsx`, der den Key automatisch an jeden Request an Port 8510 anhängt.
+Die Frontends laden den API-Key automatisch vom Backend-Endpoint `/api/config/api-key` — kein hardcoded Key mehr im Frontend-Code.
 
 ---
 
@@ -251,7 +251,17 @@ FRONTEND_PORT=5175
 DASHBOARD_REACT_PORT=5176
 
 # API-Key Schutz (Header: X-API-Key)
-API_KEY=_e5UbYEqjSrcVhJsisG61weptwVD8eBMLx-vPf42OVY
+API_KEY=<dein-sicherer-api-key>
+
+# JWT Secret für Token-Signierung
+JWT_SECRET=<dein-jwt-secret>
+
+# Superuser-Zugangsdaten
+SUPERUSER_USERNAME=admin
+SUPERUSER_PASSWORD=<dein-sicheres-passwort>
+
+# Erlaubte CORS-Origins (kommagetrennt)
+ALLOWED_ORIGINS=http://localhost:5173,http://localhost:5174,http://greenzone.hopto.org
 ```
 
 ---

@@ -1,16 +1,14 @@
-export const API_BASE = `http://${window.location.hostname}:8510/api`
-export const SERVER_BASE = `http://${window.location.hostname}:8510`
-export const API_KEY = '_e5UbYEqjSrcVhJsisG61weptwVD8eBMLx-vPf42OVY'
+export const API_BASE = `${window.location.origin}/api`
+export const SERVER_BASE = `${window.location.origin}`
 
 // Helper: Headers mit API-Key
 export function apiHeaders(extra = {}) {
   return {
-    'X-API-Key': API_KEY,
     ...extra,
   }
 }
 
-// Helper: fetch mit API-Key
+// Helper: fetch mit API-Key (Key wird global in main.jsx gesetzt)
 export async function apiFetch(url, options = {}) {
   const headers = { ...apiHeaders(), ...options.headers }
   const res = await fetch(url, { ...options, headers })

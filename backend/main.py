@@ -11,39 +11,117 @@ import shutil
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import msal
 import base64
+import secrets
+import hashlib
+import bcrypt
+import jwt
+import pyotp
 from contextlib import contextmanager
+import urllib.request
+import urllib.parse
+import urllib.error
+import time
+import threading
+import logging
+from collections import deque
+
+# ─── Monitoring: Request-Log & Metriken ───────────────────────────────────────
+_monitor_lock = threading.Lock()
+_request_log = deque(maxlen=500)        # letzte 500 Requests
+_error_log = deque(maxlen=200)          # letzte 200 Fehler
+_start_time = time.time()
+_request_counts = {"total": 0, "errors": 0, "by_method": {}, "by_status": {}, "by_path": {}}
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logger = logging.getLogger("greenzone")
 
 # ─── Security: Allowed upload extensions and max size ─────────────────────────
 ALLOWED_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tiff'}
 MAX_UPLOAD_SIZE = 20 * 1024 * 1024  # 20 MB
 
-# ─── API-Key aus .env laden ──────────────────────────────────────────────────
+# ─── Konfiguration aus .env laden ────────────────────────────────────────────
 _env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
-API_KEY = None
+_env_vars = {}
 if os.path.exists(_env_path):
     with open(_env_path, 'r') as f:
         for line in f:
             line = line.strip()
-            if line.startswith("API_KEY=") and not line.startswith("#"):
-                API_KEY = line.split("=", 1)[1].strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, val = line.split("=", 1)
+                _env_vars[key.strip()] = val.strip()
+
+API_KEY = _env_vars.get("API_KEY")
+JWT_SECRET = _env_vars.get("JWT_SECRET")
+SUPERUSER_USERNAME = _env_vars.get("SUPERUSER_USERNAME", "admin")
+_superuser_pw = _env_vars.get("SUPERUSER_PASSWORD")
+ALLOWED_ORIGINS_ENV = _env_vars.get("ALLOWED_ORIGINS", "")
+
+if not API_KEY:
+    raise RuntimeError("FEHLER: API_KEY nicht in .env konfiguriert! Server kann nicht starten.")
+if not JWT_SECRET:
+    raise RuntimeError("FEHLER: JWT_SECRET nicht in .env konfiguriert! Server kann nicht starten.")
+if not _superuser_pw:
+    raise RuntimeError("FEHLER: SUPERUSER_PASSWORD nicht in .env konfiguriert! Server kann nicht starten.")
+
+SUPERUSER_PASSWORD_BCRYPT = bcrypt.hashpw(_superuser_pw.encode(), bcrypt.gensalt()).decode()
+del _superuser_pw  # Passwort sofort aus dem Speicher entfernen
+JWT_ALGORITHM = "HS256"
+JWT_EXPIRY_HOURS = 24
+
+
+def _hash_password(password: str) -> str:
+    """Passwort mit bcrypt hashen."""
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+
+
+def _verify_password(password: str, hashed: str) -> bool:
+    """Passwort gegen bcrypt-Hash prüfen. Unterstützt auch alte SHA256-Hashes für Migration."""
+    if hashed.startswith("$2b$") or hashed.startswith("$2a$"):
+        return bcrypt.checkpw(password.encode(), hashed.encode())
+    # Fallback: alter SHA256-Hash (Migration)
+    return hashlib.sha256(password.encode()).hexdigest() == hashed
+
+# ─── Rate-Limiting ──────────────────────────────────────────────────────────
+_rate_limit_lock = threading.Lock()
+_login_attempts = {}  # IP -> [(timestamp, ...)]
+RATE_LIMIT_WINDOW = 300   # 5 Minuten
+RATE_LIMIT_MAX = 10       # max 10 Login-Versuche pro Fenster
 
 # Endpoints die KEINEN API-Key brauchen (Healthcheck, Docs, Static Files)
-PUBLIC_PATHS = {"/api/healthcheck", "/docs", "/openapi.json", "/redoc"}
+PUBLIC_PATHS = {"/api/healthcheck", "/docs", "/openapi.json", "/redoc", "/api/auth/login", "/api/auth/token-login", "/api/auth/2fa/status"}
 PUBLIC_PREFIXES = ("/uploads/",)
 
 app = FastAPI(title="Hohenberg Pflegemanager API")
 
 
+# ─── Rate-Limiting Hilfsfunktion ─────────────────────────────────────────────
+def _check_rate_limit(client_ip: str) -> bool:
+    """Prüft ob eine IP zu viele Login-Versuche hat. Gibt True zurück wenn blockiert."""
+    now = time.time()
+    with _rate_limit_lock:
+        attempts = _login_attempts.get(client_ip, [])
+        # Alte Einträge entfernen
+        attempts = [t for t in attempts if now - t < RATE_LIMIT_WINDOW]
+        _login_attempts[client_ip] = attempts
+        if len(attempts) >= RATE_LIMIT_MAX:
+            return True
+        return False
+
+def _record_login_attempt(client_ip: str):
+    """Zeichnet einen Login-Versuch auf."""
+    with _rate_limit_lock:
+        if client_ip not in _login_attempts:
+            _login_attempts[client_ip] = []
+        _login_attempts[client_ip].append(time.time())
+
+
 # ─── API-Key Middleware ──────────────────────────────────────────────────────
 class ApiKeyMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
-        # Kein Key konfiguriert = kein Schutz (Entwicklungsmodus)
-        if not API_KEY:
-            return await call_next(request)
 
         path = request.url.path
 
@@ -70,24 +148,79 @@ class ApiKeyMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
+# ─── Monitoring Middleware ────────────────────────────────────────────────────
+class MonitoringMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        start = time.time()
+        client_ip = request.headers.get("X-Real-IP", request.client.host if request.client else "unknown")
+        method = request.method
+        path = request.url.path
+
+        try:
+            response = await call_next(request)
+            status = response.status_code
+        except Exception as exc:
+            status = 500
+            duration_ms = round((time.time() - start) * 1000, 1)
+            entry = {
+                "ts": datetime.now().isoformat(),
+                "method": method, "path": path, "status": status,
+                "duration_ms": duration_ms, "ip": client_ip,
+                "error": str(exc)
+            }
+            with _monitor_lock:
+                _error_log.append(entry)
+                _request_counts["total"] += 1
+                _request_counts["errors"] += 1
+            raise
+
+        duration_ms = round((time.time() - start) * 1000, 1)
+        entry = {
+            "ts": datetime.now().isoformat(),
+            "method": method, "path": path, "status": status,
+            "duration_ms": duration_ms, "ip": client_ip
+        }
+
+        # Monitoring-Requests nicht ins eigene Monitoring aufnehmen (sonst Endlosschleife)
+        if not path.startswith("/api/monitoring/"):
+            with _monitor_lock:
+                _request_log.append(entry)
+                _request_counts["total"] += 1
+                _request_counts["by_method"][method] = _request_counts["by_method"].get(method, 0) + 1
+                _request_counts["by_status"][str(status)] = _request_counts["by_status"].get(str(status), 0) + 1
+                # Pfad-Statistik (nur /api/ Pfade, max 100 verschiedene)
+                if path.startswith("/api/") and len(_request_counts["by_path"]) < 100:
+                    _request_counts["by_path"][path] = _request_counts["by_path"].get(path, 0) + 1
+                elif path in _request_counts["by_path"]:
+                    _request_counts["by_path"][path] += 1
+                if status >= 400:
+                    _request_counts["errors"] += 1
+                    entry_err = {**entry}
+                    _error_log.append(entry_err)
+
+        if status >= 400:
+            logger.warning(f"{method} {path} → {status} ({duration_ms}ms) [{client_ip}]")
+        elif duration_ms > 1000:
+            logger.info(f"{method} {path} → {status} ({duration_ms}ms) SLOW [{client_ip}]")
+
+        return response
+
+
 # CORS muss VOR ApiKey-Middleware registriert werden (Starlette Middleware-Reihenfolge)
-# CORS: Nur erlaubte Origins (Streamlit, React Dashboard, Mobile App)
-CORS_ORIGINS = [
-    "http://localhost:8501",    # Streamlit Dashboard
-    "http://localhost:5175",    # React Mobile App
-    "http://localhost:5176",    # React Dashboard
-    "http://127.0.0.1:8501",
-    "http://127.0.0.1:5175",
-    "http://127.0.0.1:5176",
+# CORS: Origins aus .env laden, Fallback auf localhost für Entwicklung
+CORS_ORIGINS = [o.strip() for o in ALLOWED_ORIGINS_ENV.split(",") if o.strip()] if ALLOWED_ORIGINS_ENV else [
+    "http://localhost:5173",
+    "http://localhost:5174",
 ]
 
+app.add_middleware(MonitoringMiddleware)
 app.add_middleware(ApiKeyMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-API-Key"],
 )
 
 # ─── Database Configuration (WAL mode for multi-user) ─────────────────────────
@@ -117,6 +250,7 @@ def get_db():
         raise
     finally:
         conn.close()
+
 
 
 def _safe_filename(filename: str) -> str:
@@ -152,6 +286,481 @@ def _get_smtp_connection(host: str, port: int, tls: bool = True):
         return server
 
 
+# ─── mobile_tokens Tabelle anlegen ────────────────────────────────────────────
+with get_db() as _conn:
+    _conn.execute("""
+        CREATE TABLE IF NOT EXISTS mobile_tokens (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            token TEXT UNIQUE NOT NULL,
+            mitarbeiter_id INTEGER NOT NULL,
+            mitarbeiter_name TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            is_active INTEGER DEFAULT 1,
+            token_type TEXT DEFAULT 'mobile'
+        )
+    """)
+    # Migration: Spalte token_type hinzufügen falls sie fehlt
+    cols = [r[1] for r in _conn.execute("PRAGMA table_info(mobile_tokens)").fetchall()]
+    if "token_type" not in cols:
+        _conn.execute("ALTER TABLE mobile_tokens ADD COLUMN token_type TEXT DEFAULT 'mobile'")
+    if "last_used" not in cols:
+        _conn.execute("ALTER TABLE mobile_tokens ADD COLUMN last_used TEXT")
+
+    # Dashboard-Benutzer Tabelle
+    _conn.execute("""
+        CREATE TABLE IF NOT EXISTS dashboard_users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            display_name TEXT DEFAULT '',
+            totp_secret TEXT,
+            is_active INTEGER DEFAULT 1,
+            created_at TEXT NOT NULL,
+            last_login TEXT
+        )
+    """)
+    # Initialen Admin-User aus .env anlegen falls noch keiner existiert
+    _existing = _conn.execute("SELECT COUNT(*) FROM dashboard_users").fetchone()[0]
+    if _existing == 0:
+        _conn.execute(
+            "INSERT INTO dashboard_users (username, password_hash, display_name, is_active, created_at) VALUES (?, ?, ?, 1, ?)",
+            (SUPERUSER_USERNAME, SUPERUSER_PASSWORD_BCRYPT, "Administrator", datetime.now().isoformat())
+        )
+
+    # Map-Annotationen Tabelle
+    _conn.execute("""
+        CREATE TABLE IF NOT EXISTS map_annotations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            liegenschaft_id INTEGER NOT NULL,
+            geojson TEXT NOT NULL,
+            label TEXT DEFAULT '',
+            annotation_type TEXT NOT NULL,
+            style_json TEXT DEFAULT '{}',
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now')),
+            FOREIGN KEY (liegenschaft_id) REFERENCES liegenschaften(id) ON DELETE CASCADE
+        )
+    """)
+    _conn.execute("CREATE INDEX IF NOT EXISTS idx_map_annotations_lieg ON map_annotations(liegenschaft_id)")
+
+    # Audit-Log Tabelle
+    _conn.execute("""
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT DEFAULT (datetime('now')),
+            user TEXT NOT NULL,
+            action TEXT NOT NULL,
+            target TEXT NOT NULL,
+            target_id TEXT,
+            details TEXT DEFAULT '',
+            ip TEXT DEFAULT ''
+        )
+    """)
+    _conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(timestamp)")
+
+
+def _audit_log(user: str, action: str, target: str, target_id=None, details="", ip=""):
+    """Schreibt einen Eintrag ins Audit-Log."""
+    try:
+        with get_db() as conn:
+            conn.execute(
+                "INSERT INTO audit_log (user, action, target, target_id, details, ip) VALUES (?, ?, ?, ?, ?, ?)",
+                (user, action, target, str(target_id) if target_id else "", details[:500], ip)
+            )
+    except Exception:
+        pass  # Audit-Log darf nie den Hauptprozess blockieren
+
+
+def _audit_from_request(request: Request, action: str, target: str, target_id=None, details=""):
+    """Audit-Log mit User aus JWT und IP aus Request."""
+    try:
+        payload = verify_dashboard_jwt(request)
+        user = payload.get("sub", "unknown")
+    except Exception:
+        user = "unknown"
+    ip = request.headers.get("X-Real-IP", request.client.host if request.client else "")
+    _audit_log(user, action, target, target_id, details, ip)
+
+
+# ─── JWT Helper ──────────────────────────────────────────────────────────────
+def verify_dashboard_jwt(request: Request) -> dict:
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Nicht autorisiert")
+    token = auth[7:]
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        return payload
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Token abgelaufen")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Ungültiges Token")
+
+
+# ─── Auth Endpoints (Multi-User + 2FA) ──────────────────────────────────────
+def _get_dashboard_user(username):
+    """Holt einen Dashboard-User aus der DB."""
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM dashboard_users WHERE username = ? AND is_active = 1", (username,)).fetchone()
+        return dict(row) if row else None
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+    totp_code: str = ""
+
+
+@app.post("/api/auth/login")
+def auth_login(body: LoginRequest, request: Request):
+    client_ip = request.headers.get("X-Real-IP", request.client.host if request.client else "unknown")
+
+    if _check_rate_limit(client_ip):
+        logger.warning(f"Rate-Limit erreicht für {client_ip}")
+        raise HTTPException(status_code=429, detail="Zu viele Login-Versuche. Bitte warten Sie 5 Minuten.")
+
+    _record_login_attempt(client_ip)
+
+    # User in DB suchen
+    user = _get_dashboard_user(body.username)
+    if not user:
+        raise HTTPException(status_code=401, detail="Ungültige Anmeldedaten")
+
+    if not _verify_password(body.password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Ungültige Anmeldedaten")
+
+    # Alten SHA256-Hash automatisch auf bcrypt migrieren
+    if not user["password_hash"].startswith("$2b$"):
+        new_hash = _hash_password(body.password)
+        with get_db() as conn:
+            conn.execute("UPDATE dashboard_users SET password_hash = ? WHERE id = ?", (new_hash, user["id"]))
+        logger.info(f"Passwort-Hash für '{body.username}' auf bcrypt migriert")
+
+    # 2FA prüfen wenn für diesen User aktiviert
+    if user.get("totp_secret"):
+        if not body.totp_code:
+            return {"requires_2fa": True, "message": "2FA-Code erforderlich"}
+        totp = pyotp.TOTP(user["totp_secret"])
+        if not totp.verify(body.totp_code, valid_window=1):
+            raise HTTPException(status_code=401, detail="Ungültiger 2FA-Code")
+
+    # Last login aktualisieren
+    with get_db() as conn:
+        conn.execute("UPDATE dashboard_users SET last_login = ? WHERE id = ?",
+                      (datetime.now().isoformat(), user["id"]))
+
+    payload = {
+        "sub": user["username"],
+        "user_id": user["id"],
+        "role": "superuser",
+        "exp": datetime.utcnow() + timedelta(hours=JWT_EXPIRY_HOURS),
+    }
+    token = jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+    _audit_log(user["username"], "login", "dashboard", ip=client_ip)
+    return {"token": token, "username": user["username"], "display_name": user.get("display_name", "")}
+
+
+@app.get("/api/auth/2fa/status")
+def get_2fa_status(username: str = ""):
+    """Gibt zurück ob 2FA für einen User aktiviert ist."""
+    if not username:
+        return {"enabled": False}
+    user = _get_dashboard_user(username)
+    return {"enabled": bool(user and user.get("totp_secret"))}
+
+
+@app.post("/api/auth/2fa/setup")
+def setup_2fa(request: Request):
+    """Generiert ein neues TOTP-Secret für den eingeloggten User."""
+    payload = verify_dashboard_jwt(request)
+    username = payload["sub"]
+    user = _get_dashboard_user(username)
+    if not user:
+        raise HTTPException(status_code=404, detail="User nicht gefunden")
+    if user.get("totp_secret"):
+        raise HTTPException(status_code=400, detail="2FA ist bereits aktiviert. Bitte zuerst deaktivieren.")
+
+    secret = pyotp.random_base32()
+    totp = pyotp.TOTP(secret)
+    display = user.get("display_name") or username
+    provisioning_uri = totp.provisioning_uri(name=f"{display} ({username})", issuer_name="GreenZone Dashboard")
+
+    return {
+        "secret": secret,
+        "provisioning_uri": provisioning_uri,
+        "message": "Scannen Sie den QR-Code mit Ihrer Authenticator-App."
+    }
+
+
+class Verify2FARequest(BaseModel):
+    secret: str
+    code: str
+
+
+@app.post("/api/auth/2fa/verify-setup")
+def verify_2fa_setup(body: Verify2FARequest, request: Request):
+    """Bestätigt 2FA-Setup mit Code aus Authenticator-App."""
+    payload = verify_dashboard_jwt(request)
+    username = payload["sub"]
+
+    totp = pyotp.TOTP(body.secret)
+    if not totp.verify(body.code, valid_window=1):
+        raise HTTPException(status_code=400, detail="Ungültiger Code. Bitte erneut versuchen.")
+
+    with get_db() as conn:
+        conn.execute("UPDATE dashboard_users SET totp_secret = ? WHERE username = ?", (body.secret, username))
+    return {"status": "enabled", "message": "2FA wurde erfolgreich aktiviert!"}
+
+
+class Disable2FARequest(BaseModel):
+    code: str
+
+
+@app.post("/api/auth/2fa/disable")
+def disable_2fa(body: Disable2FARequest, request: Request):
+    """Deaktiviert 2FA für den eingeloggten User."""
+    payload = verify_dashboard_jwt(request)
+    username = payload["sub"]
+    user = _get_dashboard_user(username)
+
+    if not user or not user.get("totp_secret"):
+        raise HTTPException(status_code=400, detail="2FA ist nicht aktiviert.")
+
+    totp = pyotp.TOTP(user["totp_secret"])
+    if not totp.verify(body.code, valid_window=1):
+        raise HTTPException(status_code=401, detail="Ungültiger 2FA-Code.")
+
+    with get_db() as conn:
+        conn.execute("UPDATE dashboard_users SET totp_secret = NULL WHERE username = ?", (username,))
+    return {"status": "disabled", "message": "2FA wurde deaktiviert."}
+
+
+# ─── Dashboard-User Verwaltung (nur für eingeloggte User) ────────────────────
+class CreateUserRequest(BaseModel):
+    username: str
+    password: str
+    display_name: str = ""
+
+
+@app.get("/api/auth/users")
+def list_dashboard_users(request: Request):
+    """Listet alle Dashboard-Benutzer auf."""
+    verify_dashboard_jwt(request)
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT id, username, display_name, is_active, created_at, last_login, "
+            "CASE WHEN totp_secret IS NOT NULL THEN 1 ELSE 0 END as has_2fa "
+            "FROM dashboard_users ORDER BY id"
+        ).fetchall()
+    return {"users": [dict(r) for r in rows]}
+
+
+@app.post("/api/auth/users")
+def create_dashboard_user(body: CreateUserRequest, request: Request):
+    """Erstellt einen neuen Dashboard-Benutzer."""
+    verify_dashboard_jwt(request)
+
+    if len(body.username) < 3:
+        raise HTTPException(status_code=400, detail="Benutzername muss mindestens 3 Zeichen haben.")
+    if len(body.password) < 8:
+        raise HTTPException(status_code=400, detail="Passwort muss mindestens 8 Zeichen haben.")
+    if body.password.isdigit() or body.password.isalpha():
+        raise HTTPException(status_code=400, detail="Passwort muss Buchstaben und Zahlen oder Sonderzeichen enthalten.")
+
+    pw_hash = _hash_password(body.password)
+    try:
+        with get_db() as conn:
+            conn.execute(
+                "INSERT INTO dashboard_users (username, password_hash, display_name, is_active, created_at) VALUES (?, ?, ?, 1, ?)",
+                (body.username, pw_hash, body.display_name or body.username, datetime.now().isoformat())
+            )
+    except Exception:
+        raise HTTPException(status_code=400, detail="Benutzername existiert bereits.")
+
+    _audit_from_request(request, "user_created", "dashboard_users", body.username, f"Name: {body.display_name}")
+    return {"status": "created", "message": f"Benutzer '{body.username}' wurde erstellt."}
+
+
+class UpdateUserRequest(BaseModel):
+    display_name: str = ""
+    password: str = ""
+    is_active: bool = True
+
+
+@app.put("/api/auth/users/{user_id}")
+def update_dashboard_user(user_id: int, body: UpdateUserRequest, request: Request):
+    """Aktualisiert einen Dashboard-Benutzer."""
+    verify_dashboard_jwt(request)
+
+    with get_db() as conn:
+        user = conn.execute("SELECT * FROM dashboard_users WHERE id = ?", (user_id,)).fetchone()
+        if not user:
+            raise HTTPException(status_code=404, detail="Benutzer nicht gefunden.")
+
+        if body.display_name:
+            conn.execute("UPDATE dashboard_users SET display_name = ? WHERE id = ?", (body.display_name, user_id))
+        if body.password:
+            if len(body.password) < 8:
+                raise HTTPException(status_code=400, detail="Passwort muss mindestens 8 Zeichen haben.")
+            pw_hash = _hash_password(body.password)
+            conn.execute("UPDATE dashboard_users SET password_hash = ? WHERE id = ?", (pw_hash, user_id))
+        conn.execute("UPDATE dashboard_users SET is_active = ? WHERE id = ?", (1 if body.is_active else 0, user_id))
+
+    return {"status": "updated", "message": "Benutzer wurde aktualisiert."}
+
+
+@app.delete("/api/auth/users/{user_id}")
+def delete_dashboard_user(user_id: int, request: Request):
+    """Löscht einen Dashboard-Benutzer (nicht den letzten aktiven)."""
+    payload = verify_dashboard_jwt(request)
+
+    with get_db() as conn:
+        user = conn.execute("SELECT username FROM dashboard_users WHERE id = ?", (user_id,)).fetchone()
+        if not user:
+            raise HTTPException(status_code=404, detail="Benutzer nicht gefunden.")
+
+        active_count = conn.execute("SELECT COUNT(*) FROM dashboard_users WHERE is_active = 1").fetchone()[0]
+        if active_count <= 1:
+            raise HTTPException(status_code=400, detail="Der letzte aktive Benutzer kann nicht gelöscht werden.")
+
+        if user["username"] == payload["sub"]:
+            raise HTTPException(status_code=400, detail="Sie können sich nicht selbst löschen.")
+
+        conn.execute("DELETE FROM dashboard_users WHERE id = ?", (user_id,))
+
+    _audit_from_request(request, "user_deleted", "dashboard_users", user["username"])
+    return {"status": "deleted", "message": f"Benutzer '{user['username']}' wurde gelöscht."}
+
+
+@app.post("/api/auth/users/{user_id}/reset-2fa")
+def reset_user_2fa(user_id: int, request: Request):
+    """Setzt die 2FA eines Users zurück (Admin-Funktion)."""
+    verify_dashboard_jwt(request)
+    with get_db() as conn:
+        user = conn.execute("SELECT username FROM dashboard_users WHERE id = ?", (user_id,)).fetchone()
+        if not user:
+            raise HTTPException(status_code=404, detail="Benutzer nicht gefunden.")
+        conn.execute("UPDATE dashboard_users SET totp_secret = NULL WHERE id = ?", (user_id,))
+    _audit_from_request(request, "2fa_reset", "dashboard_users", user["username"])
+    return {"status": "reset", "message": f"2FA für '{user['username']}' wurde zurückgesetzt."}
+
+
+@app.get("/api/audit_log")
+def get_audit_log(request: Request, limit: int = 100):
+    """Audit-Log abrufen."""
+    verify_dashboard_jwt(request)
+    with get_db() as conn:
+        rows = conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (min(limit, 500),)).fetchall()
+    return {"count": len(rows), "entries": [dict(r) for r in rows]}
+
+
+@app.get("/api/auth/verify")
+def auth_verify(request: Request):
+    payload = verify_dashboard_jwt(request)
+    return {"valid": True, "username": payload["sub"]}
+
+
+@app.get("/api/auth/validate-token")
+def auth_validate_token(token: str):
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT mitarbeiter_id, mitarbeiter_name, token_type FROM mobile_tokens WHERE token = ? AND is_active = 1",
+            (token,)
+        ).fetchone()
+    if not row:
+        return {"valid": False}
+    # Track last_used
+    try:
+        with get_db() as conn:
+            conn.execute("UPDATE mobile_tokens SET last_used = ? WHERE token = ?", (datetime.now().isoformat(), token))
+    except Exception:
+        pass
+    return {"valid": True, "mitarbeiter_name": row["mitarbeiter_name"], "mitarbeiter_id": row["mitarbeiter_id"], "token_type": row["token_type"] or "mobile"}
+
+
+@app.get("/api/auth/token-login")
+def auth_token_login(token: str):
+    """Dashboard-Login via persistentem Token (QR-Code)."""
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT id, mitarbeiter_name, token_type FROM mobile_tokens WHERE token = ? AND is_active = 1 AND token_type = 'dashboard'",
+            (token,)
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=401, detail="Ungültiger oder abgelaufener Token")
+    payload = {
+        "sub": SUPERUSER_USERNAME,
+        "role": "superuser",
+        "exp": datetime.utcnow() + timedelta(hours=JWT_EXPIRY_HOURS),
+    }
+    jwt_token = jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+    return {"token": jwt_token, "username": SUPERUSER_USERNAME}
+
+
+# ─── QR-Code / Token Endpoints ──────────────────────────────────────────────
+class QRGenerateRequest(BaseModel):
+    mitarbeiter_id: int = 0
+    token_type: str = "mobile"
+
+
+@app.post("/api/qr/generate")
+def qr_generate(body: QRGenerateRequest, request: Request):
+    verify_dashboard_jwt(request)
+    token = secrets.token_urlsafe(32)
+    if body.token_type == "dashboard":
+        name = "Superuser (Dashboard)"
+        with get_db() as conn:
+            conn.execute(
+                "INSERT INTO mobile_tokens (token, mitarbeiter_id, mitarbeiter_name, created_at, token_type) VALUES (?, ?, ?, ?, ?)",
+                (token, 0, name, datetime.now().isoformat(), "dashboard")
+            )
+        url = f"http://greenzone.hopto.org/dashboard/?token={token}"
+        return {"token": token, "mitarbeiter_name": name, "url": url, "token_type": "dashboard"}
+    else:
+        with get_db() as conn:
+            ma = conn.execute("SELECT id, name FROM mitarbeiter_profile WHERE id = ?", (body.mitarbeiter_id,)).fetchone()
+            if not ma:
+                raise HTTPException(status_code=404, detail="Mitarbeiter nicht gefunden")
+            conn.execute(
+                "INSERT INTO mobile_tokens (token, mitarbeiter_id, mitarbeiter_name, created_at, token_type) VALUES (?, ?, ?, ?, ?)",
+                (token, ma["id"], ma["name"], datetime.now().isoformat(), "mobile")
+            )
+        url = f"http://greenzone.hopto.org/mobile/?token={token}"
+        return {"token": token, "mitarbeiter_name": ma["name"], "url": url, "token_type": "mobile"}
+
+
+@app.get("/api/qr/list")
+def qr_list(request: Request):
+    verify_dashboard_jwt(request)
+    with get_db() as conn:
+        rows = conn.execute("SELECT id, token, mitarbeiter_id, mitarbeiter_name, created_at, is_active, token_type FROM mobile_tokens ORDER BY created_at DESC").fetchall()
+    return [dict(r) for r in rows]
+
+
+class QRUpdateRequest(BaseModel):
+    mitarbeiter_name: str
+
+
+@app.put("/api/qr/{token_id}")
+def qr_update(token_id: int, body: QRUpdateRequest, request: Request):
+    verify_dashboard_jwt(request)
+    name = body.mitarbeiter_name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Name darf nicht leer sein")
+    with get_db() as conn:
+        conn.execute("UPDATE mobile_tokens SET mitarbeiter_name = ? WHERE id = ?", (name, token_id))
+    return {"status": "updated"}
+
+
+@app.delete("/api/qr/{token_id}")
+def qr_revoke(token_id: int, request: Request):
+    verify_dashboard_jwt(request)
+    with get_db() as conn:
+        conn.execute("UPDATE mobile_tokens SET is_active = 0 WHERE id = ?", (token_id,))
+    return {"status": "revoked"}
+
+
+# ─── Pydantic Models ────────────────────────────────────────────────────────
 class WorkLog(BaseModel):
     liegenschaft_id: int
     task_ids: list[int]
@@ -428,6 +1037,163 @@ def get_stats():
     }
 
 
+@app.get("/api/controlling")
+def get_controlling(
+    von: str = "", bis: str = "",
+    kunde_id: int = 0, mitarbeiter: str = "", kategorie: str = ""
+):
+    """Controlling-Auswertung mit Filtern."""
+    with get_db() as conn:
+        # Basis-Query: Arbeitsprotokolle mit Joins
+        where_clauses = []
+        params = []
+
+        if von:
+            where_clauses.append("a.datum >= ?")
+            params.append(von)
+        if bis:
+            where_clauses.append("a.datum <= ?")
+            params.append(bis + " 23:59:59")
+        if kunde_id:
+            where_clauses.append("l.kunden_id = ?")
+            params.append(kunde_id)
+        if mitarbeiter:
+            where_clauses.append("a.mitarbeiter = ?")
+            params.append(mitarbeiter)
+        if kategorie:
+            where_clauses.append("le.kategorie = ?")
+            params.append(kategorie)
+
+        where_sql = (" WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+
+        # Erledigte Aufgaben im Zeitraum
+        rows = conn.execute(f"""
+            SELECT a.id, a.datum, a.mitarbeiter, a.notiz, a.status,
+                   le.aufgabe, le.kategorie, le.soll_frequenz,
+                   l.belegenheit, l.stadtteil, l.kunden_id, l.id as lid,
+                   k.name as kunde
+            FROM arbeitsprotokolle a
+            LEFT JOIN leistungen le ON a.leistung_id = le.id
+            LEFT JOIN liegenschaften l ON a.liegenschaft_id = l.id
+            LEFT JOIN kunden k ON l.kunden_id = k.id
+            {where_sql}
+            ORDER BY a.datum DESC
+        """, params).fetchall()
+
+        erledigte = [dict(r) for r in rows]
+
+        # KPI: Pro Kunde
+        pro_kunde = {}
+        for r in erledigte:
+            k = r.get("kunde") or "Unbekannt"
+            pro_kunde[k] = pro_kunde.get(k, 0) + 1
+        pro_kunde_list = sorted([{"kunde": k, "count": v} for k, v in pro_kunde.items()], key=lambda x: -x["count"])
+
+        # KPI: Pro Mitarbeiter
+        pro_ma = {}
+        for r in erledigte:
+            m = r.get("mitarbeiter") or "Unbekannt"
+            pro_ma[m] = pro_ma.get(m, 0) + 1
+        pro_ma_list = sorted([{"mitarbeiter": k, "count": v} for k, v in pro_ma.items()], key=lambda x: -x["count"])
+
+        # KPI: Pro Kategorie
+        pro_kat = {}
+        for r in erledigte:
+            k = r.get("kategorie") or "Sonstiges"
+            pro_kat[k] = pro_kat.get(k, 0) + 1
+        pro_kat_list = sorted([{"kategorie": k, "count": v} for k, v in pro_kat.items()], key=lambda x: -x["count"])
+
+        # KPI: Pro Tag (Zeitverlauf)
+        pro_tag = {}
+        for r in erledigte:
+            tag = (r.get("datum") or "")[:10]
+            if tag:
+                pro_tag[tag] = pro_tag.get(tag, 0) + 1
+        pro_tag_list = sorted([{"datum": k, "count": v} for k, v in pro_tag.items()], key=lambda x: x["datum"])
+
+        # KPI: Besuchte Liegenschaften
+        besuchte_ids = set(r.get("lid") for r in erledigte if r.get("lid"))
+
+        # Gesamtzahl Liegenschaften (mit Filter)
+        if kunde_id:
+            total_lieg = conn.execute("SELECT COUNT(*) FROM liegenschaften WHERE kunden_id = ?", (kunde_id,)).fetchone()[0]
+        else:
+            total_lieg = conn.execute("SELECT COUNT(*) FROM liegenschaften").fetchone()[0]
+
+        # Geplante Leistungen (Soll)
+        soll_where = []
+        soll_params = []
+        if kunde_id:
+            soll_where.append("l.kunden_id = ?")
+            soll_params.append(kunde_id)
+        if kategorie:
+            soll_where.append("le.kategorie = ?")
+            soll_params.append(kategorie)
+        soll_sql = (" WHERE " + " AND ".join(soll_where)) if soll_where else ""
+        total_soll = conn.execute(f"""
+            SELECT COUNT(*) FROM leistungen le
+            JOIN liegenschaften l ON le.liegenschaft_id = l.id
+            {soll_sql}
+        """, soll_params).fetchone()[0]
+
+        # Nicht besuchte Liegenschaften (Top 20)
+        nicht_besucht_where = []
+        nicht_besucht_params = []
+        if kunde_id:
+            nicht_besucht_where.append("l.kunden_id = ?")
+            nicht_besucht_params.append(kunde_id)
+
+        nb_sql = (" AND " + " AND ".join(nicht_besucht_where)) if nicht_besucht_where else ""
+
+        nicht_besucht = conn.execute(f"""
+            SELECT l.id, l.belegenheit, l.stadtteil, k.name as kunde,
+                   (SELECT COUNT(*) FROM leistungen le2 WHERE le2.liegenschaft_id = l.id) as soll_aufgaben,
+                   (SELECT MAX(a2.datum) FROM arbeitsprotokolle a2 WHERE a2.liegenschaft_id = l.id) as letzter_besuch
+            FROM liegenschaften l
+            JOIN kunden k ON l.kunden_id = k.id
+            WHERE l.id NOT IN (
+                SELECT DISTINCT a3.liegenschaft_id FROM arbeitsprotokolle a3
+                {(" WHERE " + " AND ".join(where_clauses[:2])) if von or bis else ""}
+            ) {nb_sql}
+            ORDER BY soll_aufgaben DESC
+            LIMIT 30
+        """, (params[:2] if von or bis else []) + nicht_besucht_params).fetchall()
+
+        # Verfügbare Filter-Optionen
+        alle_mitarbeiter = [r[0] for r in conn.execute(
+            "SELECT DISTINCT mitarbeiter FROM arbeitsprotokolle WHERE mitarbeiter IS NOT NULL AND mitarbeiter != '' ORDER BY mitarbeiter"
+        ).fetchall()]
+        alle_kategorien = [r[0] for r in conn.execute(
+            "SELECT DISTINCT kategorie FROM leistungen WHERE kategorie IS NOT NULL AND kategorie != '' ORDER BY kategorie"
+        ).fetchall()]
+        alle_kunden = [dict(r) for r in conn.execute(
+            "SELECT id, name FROM kunden ORDER BY name"
+        ).fetchall()]
+
+    return {
+        "kpis": {
+            "erledigte_aufgaben": len(erledigte),
+            "soll_aufgaben": total_soll,
+            "erfuellungsquote": round(len(erledigte) / max(total_soll, 1) * 100, 1),
+            "besuchte_liegenschaften": len(besuchte_ids),
+            "total_liegenschaften": total_lieg,
+            "besuchsquote": round(len(besuchte_ids) / max(total_lieg, 1) * 100, 1),
+            "aktive_mitarbeiter": len(pro_ma),
+        },
+        "pro_kunde": pro_kunde_list,
+        "pro_mitarbeiter": pro_ma_list,
+        "pro_kategorie": pro_kat_list,
+        "zeitverlauf": pro_tag_list,
+        "nicht_besucht": [dict(r) for r in nicht_besucht],
+        "details": erledigte[:200],
+        "filter_optionen": {
+            "mitarbeiter": alle_mitarbeiter,
+            "kategorien": alle_kategorien,
+            "kunden": alle_kunden,
+        }
+    }
+
+
 @app.post("/api/upload_photo")
 async def upload_photo(
     request: Request,
@@ -590,6 +1356,7 @@ def _init_oauth_table():
             provider TEXT DEFAULT 'microsoft',
             client_id TEXT,
             tenant_id TEXT DEFAULT 'common',
+            client_secret TEXT,
             access_token TEXT,
             refresh_token TEXT,
             token_expiry TEXT,
@@ -599,6 +1366,12 @@ def _init_oauth_table():
             updated_at TEXT
         )
     """)
+    # Migration: fehlende Spalten hinzufügen
+    cols = [r[1] for r in cursor.execute("PRAGMA table_info(mail_oauth)").fetchall()]
+    if "client_secret" not in cols:
+        cursor.execute("ALTER TABLE mail_oauth ADD COLUMN client_secret TEXT")
+    if "client_secret_id" not in cols:
+        cursor.execute("ALTER TABLE mail_oauth ADD COLUMN client_secret_id TEXT")
     conn.commit()
     conn.close()
 
@@ -756,7 +1529,7 @@ def apply_provider_preset(provider_key: str):
 MS_DEFAULT_CLIENT_ID = "d3590ed6-52b3-4102-aeff-aad2292ab01c"  # Microsoft Office public client
 MS_AUTHORITY = "https://login.microsoftonline.com/{tenant}"
 MS_SCOPES = [
-    "https://outlook.office365.com/SMTP.Send",
+    "https://graph.microsoft.com/Mail.Send",
     "offline_access",
     "openid",
     "profile",
@@ -827,9 +1600,13 @@ def _get_fresh_access_token():
     # Token refreshen mit MSAL
     client_id = oauth.get("client_id") or MS_DEFAULT_CLIENT_ID
     tenant_id = oauth.get("tenant_id") or "common"
+    client_secret = oauth.get("client_secret") or ""
     authority = MS_AUTHORITY.format(tenant=tenant_id)
 
-    app_msal = msal.PublicClientApplication(client_id, authority=authority)
+    if client_secret:
+        app_msal = msal.ConfidentialClientApplication(client_id, client_credential=client_secret, authority=authority)
+    else:
+        app_msal = msal.PublicClientApplication(client_id, authority=authority)
     result = app_msal.acquire_token_by_refresh_token(
         oauth["refresh_token"],
         scopes=MS_SCOPES[:1]  # nur SMTP.Send
@@ -845,6 +1622,60 @@ def _get_fresh_access_token():
         return None, result.get("error_description", "Token-Refresh fehlgeschlagen")
 
 
+class OAuthConfigRequest(BaseModel):
+    client_id: str
+    tenant_id: str
+    client_secret_id: str = ""
+    client_secret: str = ""
+    user_email: str = ""
+
+
+@app.post("/api/mail/oauth/config")
+def save_oauth_config(body: OAuthConfigRequest):
+    """Speichert OAuth-App-Credentials (Anwendungs-ID, Verzeichnis-ID, Geheimnis)."""
+    conn = get_db_connection()
+    now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    conn.execute("""
+        INSERT INTO mail_oauth (id, provider, client_id, tenant_id, client_secret_id, client_secret, user_email, updated_at)
+        VALUES (1, 'microsoft', ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            client_id=excluded.client_id, tenant_id=excluded.tenant_id,
+            client_secret_id=excluded.client_secret_id, client_secret=excluded.client_secret,
+            user_email=excluded.user_email, updated_at=excluded.updated_at
+    """, (body.client_id, body.tenant_id, body.client_secret_id, body.client_secret, body.user_email, now))
+    conn.commit()
+    conn.close()
+
+    # SMTP-Config automatisch auf Office 365 setzen
+    conn2 = get_db_connection()
+    conn2.execute("""
+        UPDATE mail_config SET smtp_host='smtp.office365.com', smtp_port=587, smtp_tls=1
+        WHERE id = 1
+    """)
+    if body.user_email:
+        conn2.execute("UPDATE mail_config SET smtp_user=?, smtp_from=? WHERE id=1", (body.user_email, body.user_email))
+    conn2.commit()
+    conn2.close()
+
+    return {"status": "saved", "message": "OAuth-Konfiguration gespeichert. Starten Sie jetzt die Anmeldung."}
+
+
+@app.get("/api/mail/oauth/config")
+def get_oauth_config_api():
+    """Gibt die OAuth-Konfiguration zurueck (ohne Tokens/Secrets)."""
+    oauth = _get_oauth_config()
+    if not oauth:
+        return {"configured": False}
+    return {
+        "configured": bool(oauth.get("client_id")),
+        "client_id": oauth.get("client_id", ""),
+        "tenant_id": oauth.get("tenant_id", ""),
+        "client_secret_id": oauth.get("client_secret_id", ""),
+        "has_secret": bool(oauth.get("client_secret")),
+        "user_email": oauth.get("user_email", ""),
+    }
+
+
 @app.get("/api/mail/oauth/status")
 def get_oauth_status():
     """Gibt den aktuellen OAuth-Status zurueck."""
@@ -855,7 +1686,8 @@ def get_oauth_status():
             "provider": None,
             "user_email": None,
             "user_name": None,
-            "message": "Nicht verbunden"
+            "message": "Nicht verbunden",
+            "configured": bool(oauth.get("client_id")) if oauth else False,
         }
 
     # Pruefen ob Token noch gueltig/refreshbar
@@ -868,6 +1700,7 @@ def get_oauth_status():
 
     return {
         "connected": True,
+        "configured": True,
         "provider": oauth.get("provider", "microsoft"),
         "user_email": oauth.get("user_email", ""),
         "user_name": oauth.get("user_name", ""),
@@ -883,10 +1716,16 @@ def start_microsoft_oauth(tenant_id: str = "common", client_id: str = ""):
     """Startet den Microsoft OAuth2 Device Code Flow."""
     global _device_code_flows
 
-    cid = client_id or MS_DEFAULT_CLIENT_ID
-    authority = MS_AUTHORITY.format(tenant=tenant_id)
+    # Gespeicherte OAuth-Config laden falls vorhanden
+    oauth_cfg = _get_oauth_config()
+    cid = client_id or (oauth_cfg.get("client_id") if oauth_cfg else "") or MS_DEFAULT_CLIENT_ID
+    tid = tenant_id if tenant_id != "common" else (oauth_cfg.get("tenant_id") if oauth_cfg else "") or "common"
+    secret = (oauth_cfg.get("client_secret") if oauth_cfg else "") or ""
+    authority = MS_AUTHORITY.format(tenant=tid)
 
     try:
+        # Device Code Flow braucht immer PublicClientApplication
+        # Secret wird separat beim Token-Abruf mitgegeben
         app_msal = msal.PublicClientApplication(cid, authority=authority)
         flow = app_msal.initiate_device_flow(scopes=MS_SCOPES[:1])
 
@@ -900,7 +1739,8 @@ def start_microsoft_oauth(tenant_id: str = "common", client_id: str = ""):
             "flow": flow,
             "app": app_msal,
             "client_id": cid,
-            "tenant_id": tenant_id,
+            "tenant_id": tid,
+            "client_secret": secret,
             "started": datetime.now().isoformat()
         }
 
@@ -929,13 +1769,44 @@ def poll_microsoft_oauth(flow_id: str):
         raise HTTPException(status_code=404, detail="Flow nicht gefunden oder abgelaufen")
 
     flow_data = _device_code_flows[flow_id]
-    app_msal = flow_data["app"]
     flow = flow_data["flow"]
+    client_secret = flow_data.get("client_secret", "")
+    cid = flow_data["client_id"]
+    tid = flow_data["tenant_id"]
+
+    logger.info(f"OAuth poll: flow_id={flow_id}, has_secret={bool(client_secret)}, secret_len={len(client_secret)}, cid={cid[:8]}, tid={tid[:8]}")
 
     try:
-        result = app_msal.acquire_token_by_device_flow(flow, exit_condition=lambda flow: True)
+        if client_secret:
+            # Mit Client Secret: Token manuell über Microsoft Token-Endpoint holen
+            token_url = f"https://login.microsoftonline.com/{tid}/oauth2/v2.0/token"
+            post_data = urllib.parse.urlencode({
+                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                "client_id": cid,
+                "client_secret": client_secret,
+                "device_code": flow["device_code"],
+            }).encode()
+            token_req = urllib.request.Request(token_url, data=post_data, method="POST")
+            token_req.add_header("Content-Type", "application/x-www-form-urlencoded")
+            try:
+                with urllib.request.urlopen(token_req, timeout=10) as resp:
+                    result = json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                error_body = json.loads(e.read())
+                if error_body.get("error") == "authorization_pending":
+                    return {"status": "pending", "message": "Warte auf Anmeldung im Browser..."}
+                elif error_body.get("error") == "expired_token":
+                    del _device_code_flows[flow_id]
+                    return {"status": "expired", "message": "Anmeldung abgelaufen. Bitte erneut starten."}
+                else:
+                    return {"status": "error", "message": error_body.get("error_description", str(e))}
+        else:
+            # Ohne Secret: PublicClientApplication
+            app_msal = flow_data["app"]
+            result = app_msal.acquire_token_by_device_flow(flow, exit_condition=lambda flow: True)
     except Exception as e:
-        return {"status": "pending", "message": "Warte auf Anmeldung im Browser..."}
+        logger.error(f"OAuth poll error: {type(e).__name__}: {e}")
+        return {"status": "error", "message": f"OAuth-Fehler: {str(e)}"}
 
     if "access_token" in result:
         # Erfolgreich! User-Info extrahieren
@@ -1001,6 +1872,69 @@ def poll_microsoft_oauth(flow_id: str):
             return {"status": "error", "message": result.get("error_description", "Unbekannter Fehler")}
     else:
         return {"status": "pending", "message": "Warte auf Anmeldung im Browser..."}
+
+
+@app.post("/api/mail/oauth/microsoft/login")
+def microsoft_oauth_direct_login(request: Request, email: str = "", password: str = ""):
+    """Direkter OAuth-Login mit E-Mail + Passwort (ROPC Flow) - braucht keinen Browser."""
+    verify_dashboard_jwt(request)
+
+    oauth_cfg = _get_oauth_config()
+    if not oauth_cfg or not oauth_cfg.get("client_id"):
+        raise HTTPException(status_code=400, detail="OAuth nicht konfiguriert. Bitte zuerst Client-ID und Secret speichern.")
+
+    cid = oauth_cfg["client_id"]
+    tid = oauth_cfg.get("tenant_id") or "common"
+    secret = oauth_cfg.get("client_secret") or ""
+    user_email = email or oauth_cfg.get("user_email", "")
+
+    if not user_email or not password:
+        raise HTTPException(status_code=400, detail="E-Mail und Passwort erforderlich.")
+
+    authority = MS_AUTHORITY.format(tenant=tid)
+
+    if secret:
+        app_msal = msal.ConfidentialClientApplication(cid, client_credential=secret, authority=authority)
+    else:
+        app_msal = msal.PublicClientApplication(cid, authority=authority)
+
+    result = app_msal.acquire_token_by_username_password(
+        username=user_email,
+        password=password,
+        scopes=MS_SCOPES[:1]
+    )
+
+    if "access_token" in result:
+        user_name = ""
+        if "id_token_claims" in result:
+            claims = result["id_token_claims"]
+            user_name = claims.get("name", "")
+
+        _save_oauth_tokens("microsoft", cid, tid, result, user_email, user_name)
+
+        # SMTP-Config automatisch setzen
+        conn = get_db_connection()
+        now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        conn.execute("""
+            INSERT INTO mail_config (id, smtp_host, smtp_port, smtp_tls, smtp_user, smtp_from, updated_at)
+            VALUES (1, 'smtp.office365.com', 587, 1, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                smtp_host='smtp.office365.com', smtp_port=587, smtp_tls=1,
+                smtp_user=excluded.smtp_user, smtp_from=excluded.smtp_from,
+                updated_at=excluded.updated_at
+        """, (user_email, user_email, now))
+        conn.commit()
+        conn.close()
+
+        return {
+            "status": "success",
+            "message": f"Erfolgreich angemeldet als {user_name} ({user_email})",
+            "user_email": user_email,
+            "user_name": user_name
+        }
+    else:
+        error_desc = result.get("error_description", "Unbekannter Fehler")
+        raise HTTPException(status_code=401, detail=f"Anmeldung fehlgeschlagen: {error_desc}")
 
 
 @app.post("/api/mail/oauth/disconnect")
@@ -1106,22 +2040,19 @@ def test_mail_connection():
             if not access_token:
                 return {"status": "error", "message": f"OAuth-Token ungueltig: {err}"}
 
-            oauth_user = oauth.get("user_email") or cfg.get("smtp_user", "")
-            auth_string = f"user={oauth_user}\x01auth=Bearer {access_token}\x01\x01"
-            auth_bytes = base64.b64encode(auth_string.encode()).decode()
-
-            with smtplib.SMTP(cfg["smtp_host"], cfg["smtp_port"], timeout=10) as server:
-                server.ehlo()
-                if cfg.get("smtp_tls"):
-                    server.starttls()
-                    server.ehlo()
-                code, resp = server.docmd("AUTH", f"XOAUTH2 {auth_bytes}")
-                if code == 235:
-                    return {"status": "success", "message": f"OAuth2-Verbindung erfolgreich! Angemeldet als {oauth_user}"}
-                else:
-                    return {"status": "error", "message": f"Auth fehlgeschlagen: {code} {resp.decode()}"}
+            # Test ueber Microsoft Graph API (HTTPS statt SMTP)
+            graph_url = "https://graph.microsoft.com/v1.0/me"
+            graph_req = urllib.request.Request(graph_url)
+            graph_req.add_header("Authorization", f"Bearer {access_token}")
+            with urllib.request.urlopen(graph_req, timeout=10) as resp:
+                user_info = json.loads(resp.read())
+            user_display = user_info.get("mail") or user_info.get("userPrincipalName") or "unbekannt"
+            return {"status": "success", "message": f"Graph API Verbindung erfolgreich! Angemeldet als {user_display} (Mail wird ueber Microsoft Graph gesendet)"}
+        except urllib.error.HTTPError as e:
+            error_body = e.read().decode()
+            return {"status": "error", "message": f"Graph API Fehler ({e.code}): {error_body[:300]}"}
         except Exception as e:
-            return {"status": "error", "message": f"OAuth2-Verbindungsfehler: {str(e)}"}
+            return {"status": "error", "message": f"Graph API Verbindungsfehler: {str(e)}"}
 
     elif cfg.get("smtp_user") and cfg.get("smtp_pass"):
         try:
@@ -1302,6 +2233,87 @@ def get_contacts(kunde_id: int, liegenschaft_id: int = None):
     rows = cursor.fetchall()
     conn.close()
     return [{"name": row["name"], "email": row["email"], "rolle": row["rolle"]} for row in rows]
+
+
+@app.get("/api/contacts_full/{kunde_id}")
+def get_contacts_full(kunde_id: int, liegenschaft_id: int = 0):
+    """Alle Kontakte eines Kunden (mit ID, Telefon, Notiz) — optional gefiltert nach Liegenschaft."""
+    with get_db() as conn:
+        if liegenschaft_id:
+            rows = conn.execute("""
+                SELECT * FROM kontakte
+                WHERE kunden_id = ? AND (liegenschaft_id = ? OR liegenschaft_id IS NULL)
+                ORDER BY name
+            """, (kunde_id, liegenschaft_id)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM kontakte WHERE kunden_id = ? ORDER BY name", (kunde_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+class KontaktCreate(BaseModel):
+    kunden_id: int
+    liegenschaft_id: int = None
+    name: str
+    email: str = ""
+    telefon: str = ""
+    rolle: str = ""
+    notiz: str = ""
+
+
+@app.post("/api/contacts")
+def create_contact(body: KontaktCreate, request: Request):
+    """Neuen Kontakt anlegen."""
+    verify_dashboard_jwt(request)
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO kontakte (kunden_id, liegenschaft_id, name, email, telefon, rolle, notiz) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (body.kunden_id, body.liegenschaft_id, body.name, body.email, body.telefon, body.rolle, body.notiz)
+        )
+        new_id = cursor.lastrowid
+    return {"ok": True, "id": new_id}
+
+
+class KontaktUpdate(BaseModel):
+    name: str = None
+    email: str = None
+    telefon: str = None
+    rolle: str = None
+    notiz: str = None
+    liegenschaft_id: int = None
+
+
+@app.put("/api/contacts/{kontakt_id}")
+def update_contact(kontakt_id: int, body: KontaktUpdate, request: Request):
+    """Kontakt aktualisieren."""
+    verify_dashboard_jwt(request)
+    with get_db() as conn:
+        existing = conn.execute("SELECT id FROM kontakte WHERE id = ?", (kontakt_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Kontakt nicht gefunden")
+        updates = []
+        params = []
+        for field in ["name", "email", "telefon", "rolle", "notiz", "liegenschaft_id"]:
+            val = getattr(body, field, None)
+            if val is not None:
+                updates.append(f"{field} = ?")
+                params.append(val)
+        if updates:
+            params.append(kontakt_id)
+            conn.execute(f"UPDATE kontakte SET {', '.join(updates)} WHERE id = ?", params)
+    return {"ok": True, "updated": kontakt_id}
+
+
+@app.delete("/api/contacts/{kontakt_id}")
+def delete_contact(kontakt_id: int, request: Request):
+    """Kontakt löschen."""
+    verify_dashboard_jwt(request)
+    with get_db() as conn:
+        existing = conn.execute("SELECT id FROM kontakte WHERE id = ?", (kontakt_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Kontakt nicht gefunden")
+        conn.execute("DELETE FROM kontakte WHERE id = ?", (kontakt_id,))
+    return {"ok": True, "deleted": kontakt_id}
 
 
 # ── Mitarbeiter-Profile ──
@@ -1594,33 +2606,94 @@ def send_mail(req: MailRequest):
     use_oauth = oauth and oauth.get("access_token") and oauth.get("provider") == "microsoft"
 
     if use_oauth:
-        # Microsoft OAuth2 XOAUTH2 Authentifizierung
+        # Microsoft Graph API - Mail senden ueber HTTPS (kein SMTP noetig)
         try:
             access_token, err = _get_fresh_access_token()
             if not access_token:
                 raise Exception(f"OAuth-Token ungueltig: {err}")
 
-            oauth_user = oauth.get("user_email") or smtp_user
-            # XOAUTH2 auth string: base64("user=<email>\x01auth=Bearer <token>\x01\x01")
-            auth_string = f"user={oauth_user}\x01auth=Bearer {access_token}\x01\x01"
-            auth_bytes = base64.b64encode(auth_string.encode()).decode()
+            # Graph API Mail-Objekt aufbauen
+            graph_mail = {
+                "message": {
+                    "subject": subject,
+                    "body": {
+                        "contentType": "Text",
+                        "content": body
+                    },
+                    "from": {
+                        "emailAddress": {"address": sender}
+                    },
+                    "toRecipients": [
+                        {"emailAddress": {"address": req.empfaenger_email}}
+                    ],
+                },
+                "saveToSentItems": True
+            }
 
-            with smtplib.SMTP(cfg["smtp_host"], cfg["smtp_port"], timeout=15) as server:
-                server.ehlo()
-                if cfg.get("smtp_tls"):
-                    server.starttls()
-                    server.ehlo()
-                server.docmd("AUTH", f"XOAUTH2 {auth_bytes}")
-                server.sendmail(sender, all_recipients, msg.as_string())
+            # CC
+            if cc_list:
+                graph_mail["message"]["ccRecipients"] = [
+                    {"emailAddress": {"address": e}} for e in cc_list
+                ]
+            # BCC
+            if bcc_list:
+                graph_mail["message"]["bccRecipients"] = [
+                    {"emailAddress": {"address": e}} for e in bcc_list
+                ]
+            # Reply-To
+            if worker_email:
+                graph_mail["message"]["replyTo"] = [
+                    {"emailAddress": {"address": worker_email}}
+                ]
+
+            # Anhaenge als Base64
+            if anhang_namen:
+                graph_mail["message"]["attachments"] = []
+                conn_foto = get_db_connection()
+                cursor_foto = conn_foto.cursor()
+                for foto_id in (req.anhang_foto_ids or []):
+                    cursor_foto.execute("SELECT dateiname, dateipfad FROM fotos WHERE id = ?", (foto_id,))
+                    foto = cursor_foto.fetchone()
+                    if foto:
+                        foto_path = os.path.join(UPLOAD_DIR, foto["dateipfad"])
+                        if os.path.exists(foto_path):
+                            with open(foto_path, "rb") as f:
+                                content_bytes = base64.b64encode(f.read()).decode()
+                            graph_mail["message"]["attachments"].append({
+                                "@odata.type": "#microsoft.graph.fileAttachment",
+                                "name": foto["dateiname"],
+                                "contentType": "application/octet-stream",
+                                "contentBytes": content_bytes
+                            })
+                conn_foto.close()
+
+            # Graph API Call
+            graph_url = "https://graph.microsoft.com/v1.0/me/sendMail"
+            graph_data = json.dumps(graph_mail).encode("utf-8")
+            graph_req = urllib.request.Request(graph_url, data=graph_data, method="POST")
+            graph_req.add_header("Authorization", f"Bearer {access_token}")
+            graph_req.add_header("Content-Type", "application/json")
+
+            with urllib.request.urlopen(graph_req, timeout=30) as resp:
+                pass  # 202 Accepted = erfolgreich
 
             _save_mail_historie(now, sender, req, subject, body, cc_list, bcc_list,
-                               vorlage_name, anhang_namen, "gesendet (OAuth2)")
+                               vorlage_name, anhang_namen, "gesendet (Graph API)")
 
-            return {"status": "sent", "message": f"Mail an {req.empfaenger_email} versendet (OAuth2)."}
+            return {"status": "sent", "message": f"Mail an {req.empfaenger_email} versendet (Microsoft Graph)."}
+        except urllib.error.HTTPError as e:
+            error_body = e.read().decode()
+            try:
+                error_detail = json.loads(error_body).get("error", {}).get("message", error_body)
+            except Exception:
+                error_detail = error_body
+            _save_mail_historie(now, sender, req, subject, body, cc_list, bcc_list,
+                               vorlage_name, anhang_namen, f"fehler (Graph): {error_detail[:200]}")
+            raise HTTPException(status_code=500, detail=f"Graph API Fehler: {error_detail}")
         except Exception as e:
             _save_mail_historie(now, sender, req, subject, body, cc_list, bcc_list,
-                               vorlage_name, anhang_namen, f"fehler (OAuth2): {str(e)}")
-            raise HTTPException(status_code=500, detail=f"OAuth2 SMTP-Fehler: {str(e)}")
+                               vorlage_name, anhang_namen, f"fehler (Graph): {str(e)}")
+            raise HTTPException(status_code=500, detail=f"Graph API Fehler: {str(e)}")
 
     elif smtp_user and smtp_pass:
         # Klassische Passwort-Authentifizierung
@@ -1915,7 +2988,7 @@ def api_db_stats():
 ALLOWED_TABLES = {
     "kunden", "liegenschaften", "leistungen", "kontakte",
     "arbeitsprotokolle", "fotos", "mail_config", "mail_vorlagen",
-    "mail_historie", "mitarbeiter_profile", "mail_oauth"
+    "mail_historie", "mitarbeiter_profile", "mail_oauth", "map_annotations", "audit_log"
 }
 
 @app.get("/api/raw_table/{table}")
@@ -1930,16 +3003,33 @@ def get_raw_table(table: str):
         rows = [dict(row) for row in cursor.fetchall()]
     return {"table": table, "columns": columns, "rows": rows, "count": len(rows)}
 
+@app.get("/api/db/schema")
+def get_db_schema():
+    """Gibt das komplette Datenbankschema zurück."""
+    with get_db() as conn:
+        tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").fetchall()
+        schema = {}
+        for t in tables:
+            name = t["name"]
+            cols = conn.execute(f"PRAGMA table_info({name})").fetchall()
+            count = conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
+            indexes = conn.execute(f"PRAGMA index_list({name})").fetchall()
+            schema[name] = {
+                "columns": [{"name": c["name"], "type": c["type"], "notnull": bool(c["notnull"]), "pk": bool(c["pk"]), "default": c["dflt_value"]} for c in cols],
+                "row_count": count,
+                "indexes": [{"name": idx["name"], "unique": bool(idx["unique"])} for idx in indexes],
+            }
+    return {"db_path": DB_PATH, "db_size_kb": round(os.path.getsize(DB_PATH) / 1024, 1), "tables": schema}
+
+
 @app.put("/api/raw_table/{table}/{row_id}")
-def update_raw_row(table: str, row_id: int, data: dict = Body(...)):
+def update_raw_row(table: str, row_id: int, request: Request, data: dict = Body(...)):
     if table not in ALLOWED_TABLES:
         raise HTTPException(status_code=400, detail=f"Tabelle '{table}' nicht erlaubt")
     with get_db() as conn:
         cursor = conn.cursor()
-        # Get valid columns
         cursor.execute(f"PRAGMA table_info({table})")
         valid_cols = {row["name"] for row in cursor.fetchall()}
-        # Filter to valid columns only, exclude id
         updates = {k: v for k, v in data.items() if k in valid_cols and k != "id"}
         if not updates:
             raise HTTPException(status_code=400, detail="Keine gültigen Felder zum Aktualisieren")
@@ -1947,7 +3037,30 @@ def update_raw_row(table: str, row_id: int, data: dict = Body(...)):
         values = list(updates.values()) + [row_id]
         cursor.execute(f"UPDATE {table} SET {set_clause} WHERE id = ?", values)
         conn.commit()
-    return {"ok": True, "updated": row_id}
+
+        # Verifikation: Daten direkt aus DB zurücklesen (nicht aus Cache)
+        cursor.execute(f"SELECT * FROM {table} WHERE id = ?", (row_id,))
+        verified_row = cursor.fetchone()
+        if not verified_row:
+            return {"ok": False, "error": "Zeile nach Update nicht mehr gefunden"}
+
+        verified = dict(verified_row)
+        mismatches = []
+        for col, expected_val in updates.items():
+            actual_val = str(verified.get(col, ""))
+            if str(expected_val) != actual_val:
+                mismatches.append({"field": col, "expected": str(expected_val), "actual": actual_val})
+
+    _audit_from_request(request, "db_update", table, row_id, f"Felder: {', '.join(updates.keys())}")
+
+    return {
+        "ok": True,
+        "updated": row_id,
+        "verified": len(mismatches) == 0,
+        "mismatches": mismatches,
+        "db_path": DB_PATH,
+        "storage": "SQLite WAL (persistent)",
+    }
 
 @app.delete("/api/raw_table/{table}/{row_id}")
 def delete_raw_row(table: str, row_id: int):
@@ -1958,6 +3071,338 @@ def delete_raw_row(table: str, row_id: int):
         cursor.execute(f"DELETE FROM {table} WHERE id = ?", (row_id,))
         conn.commit()
     return {"ok": True, "deleted": row_id}
+
+
+# ─── MAP ANNOTATIONS ENDPOINTS ────────────────────────────────────────────────
+
+class MapAnnotationCreate(BaseModel):
+    liegenschaft_id: int
+    geojson: dict
+    label: str = ""
+    annotation_type: str
+    style_json: dict = {}
+
+class MapAnnotationUpdate(BaseModel):
+    geojson: dict = None
+    label: str = None
+    style_json: dict = None
+
+class MapPositionUpdate(BaseModel):
+    latitude: float
+    longitude: float
+
+
+@app.get("/api/map_annotations/{liegenschaft_id}")
+def get_map_annotations(liegenschaft_id: int, request: Request):
+    """Alle Annotationen für eine Liegenschaft."""
+    verify_dashboard_jwt(request)
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM map_annotations WHERE liegenschaft_id = ? ORDER BY id", (liegenschaft_id,)
+        ).fetchall()
+    result = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["geojson"] = json.loads(d["geojson"])
+        except Exception:
+            pass
+        try:
+            d["style_json"] = json.loads(d["style_json"])
+        except Exception:
+            d["style_json"] = {}
+        result.append(d)
+    return result
+
+
+@app.get("/api/map_annotations_bulk")
+def get_map_annotations_bulk(request: Request, kunden_id: int = 0):
+    """Alle Annotationen (optional gefiltert nach Kunde)."""
+    verify_dashboard_jwt(request)
+    with get_db() as conn:
+        if kunden_id:
+            rows = conn.execute("""
+                SELECT ma.* FROM map_annotations ma
+                JOIN liegenschaften l ON ma.liegenschaft_id = l.id
+                WHERE l.kunden_id = ? ORDER BY ma.id
+            """, (kunden_id,)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM map_annotations ORDER BY id").fetchall()
+    result = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["geojson"] = json.loads(d["geojson"])
+        except Exception:
+            pass
+        try:
+            d["style_json"] = json.loads(d["style_json"])
+        except Exception:
+            d["style_json"] = {}
+        result.append(d)
+    return result
+
+
+@app.post("/api/map_annotations")
+def create_map_annotation(body: MapAnnotationCreate, request: Request):
+    """Neue Annotation erstellen."""
+    verify_dashboard_jwt(request)
+    with get_db() as conn:
+        # Prüfe ob Liegenschaft existiert
+        exists = conn.execute("SELECT id FROM liegenschaften WHERE id = ?", (body.liegenschaft_id,)).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail="Liegenschaft nicht gefunden")
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO map_annotations (liegenschaft_id, geojson, label, annotation_type, style_json) VALUES (?, ?, ?, ?, ?)",
+            (body.liegenschaft_id, json.dumps(body.geojson), body.label, body.annotation_type, json.dumps(body.style_json))
+        )
+        new_id = cursor.lastrowid
+    return {"ok": True, "id": new_id}
+
+
+@app.put("/api/map_annotations/{annotation_id}")
+def update_map_annotation(annotation_id: int, body: MapAnnotationUpdate, request: Request):
+    """Annotation bearbeiten (Geometrie, Stil, Label)."""
+    verify_dashboard_jwt(request)
+    with get_db() as conn:
+        existing = conn.execute("SELECT id FROM map_annotations WHERE id = ?", (annotation_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Annotation nicht gefunden")
+        updates = []
+        params = []
+        if body.geojson is not None:
+            updates.append("geojson = ?")
+            params.append(json.dumps(body.geojson))
+        if body.label is not None:
+            updates.append("label = ?")
+            params.append(body.label)
+        if body.style_json is not None:
+            updates.append("style_json = ?")
+            params.append(json.dumps(body.style_json))
+        if updates:
+            updates.append("updated_at = datetime('now')")
+            params.append(annotation_id)
+            conn.execute(f"UPDATE map_annotations SET {', '.join(updates)} WHERE id = ?", params)
+    return {"ok": True, "updated": annotation_id}
+
+
+@app.delete("/api/map_annotations/{annotation_id}")
+def delete_map_annotation(annotation_id: int, request: Request):
+    """Annotation löschen."""
+    verify_dashboard_jwt(request)
+    with get_db() as conn:
+        existing = conn.execute("SELECT id, geojson, label, annotation_type, style_json, liegenschaft_id FROM map_annotations WHERE id = ?", (annotation_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Annotation nicht gefunden")
+        deleted_data = dict(existing)
+        conn.execute("DELETE FROM map_annotations WHERE id = ?", (annotation_id,))
+    try:
+        deleted_data["geojson"] = json.loads(deleted_data["geojson"])
+        deleted_data["style_json"] = json.loads(deleted_data["style_json"])
+    except Exception:
+        pass
+    return {"ok": True, "deleted": annotation_id, "data": deleted_data}
+
+
+@app.put("/api/map_property_position/{liegenschaft_id}")
+def update_map_property_position(liegenschaft_id: int, body: MapPositionUpdate, request: Request):
+    """Liegenschaft-Position (Marker) aktualisieren."""
+    verify_dashboard_jwt(request)
+    # Plausibilitätsprüfung Hamburg-Region
+    if not (53.3 <= body.latitude <= 53.8 and 9.5 <= body.longitude <= 10.5):
+        raise HTTPException(status_code=400, detail="Koordinaten liegen außerhalb des erwarteten Bereichs (Hamburg)")
+    with get_db() as conn:
+        existing = conn.execute("SELECT id, latitude, longitude FROM liegenschaften WHERE id = ?", (liegenschaft_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Liegenschaft nicht gefunden")
+        old_lat, old_lng = existing["latitude"], existing["longitude"]
+        conn.execute("UPDATE liegenschaften SET latitude = ?, longitude = ? WHERE id = ?",
+                     (body.latitude, body.longitude, liegenschaft_id))
+    _audit_from_request(request, "position_moved", "liegenschaften", liegenschaft_id,
+        f"Von ({old_lat},{old_lng}) nach ({body.latitude},{body.longitude})")
+    return {"ok": True, "updated": liegenschaft_id,
+            "old": {"latitude": old_lat, "longitude": old_lng},
+            "new": {"latitude": body.latitude, "longitude": body.longitude}}
+
+
+# ─── MONITORING ENDPOINTS (JWT-geschützt) ─────────────────────────────────────
+
+@app.get("/api/monitoring/all")
+def monitoring_all(request: Request):
+    """Alle Monitoring-Daten in einem einzigen Call (statt 7 einzelne)."""
+    verify_dashboard_jwt(request)
+    return {
+        "overview": _get_overview_data(),
+        "services": _get_services_data(),
+        "requests": _get_requests_data(50),
+        "errors": _get_errors_data(50),
+        "top_endpoints": _get_top_endpoints_data(),
+        "active_tokens": _get_active_tokens_data(),
+        "nginx": _get_nginx_data(),
+    }
+
+
+def _get_overview_data():
+    uptime_sec = time.time() - _start_time
+    days, rem = divmod(int(uptime_sec), 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    disk = shutil.disk_usage("/")
+    mem_info = {}
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                parts = line.split()
+                if parts[0] in ("MemTotal:", "MemAvailable:", "MemFree:"):
+                    mem_info[parts[0].rstrip(":")] = int(parts[1]) * 1024
+    except Exception:
+        pass
+    cpu_load = [0, 0, 0]
+    try:
+        with open("/proc/loadavg") as f:
+            parts = f.read().split()
+            cpu_load = [float(parts[0]), float(parts[1]), float(parts[2])]
+    except Exception:
+        pass
+    with _monitor_lock:
+        counts = {**_request_counts, "by_method": dict(_request_counts["by_method"]),
+                  "by_status": dict(_request_counts["by_status"])}
+    return {
+        "uptime": f"{days}d {hours}h {minutes}m {secs}s",
+        "uptime_seconds": int(uptime_sec),
+        "started_at": datetime.fromtimestamp(_start_time).isoformat(),
+        "requests": counts,
+        "system": {
+            "cpu_load_1m": cpu_load[0], "cpu_load_5m": cpu_load[1], "cpu_load_15m": cpu_load[2],
+            "memory_total_mb": round(mem_info.get("MemTotal", 0) / 1048576, 1),
+            "memory_available_mb": round(mem_info.get("MemAvailable", 0) / 1048576, 1),
+            "memory_used_percent": round(
+                (1 - mem_info.get("MemAvailable", 0) / max(mem_info.get("MemTotal", 1), 1)) * 100, 1
+            ) if mem_info.get("MemTotal") else 0,
+            "disk_total_gb": round(disk.total / (1024**3), 1),
+            "disk_used_gb": round(disk.used / (1024**3), 1),
+            "disk_free_gb": round(disk.free / (1024**3), 1),
+            "disk_used_percent": round(disk.used / max(disk.total, 1) * 100, 1),
+        }
+    }
+
+def _get_requests_data(limit=100):
+    limit = min(limit, 500)
+    with _monitor_lock:
+        entries = list(_request_log)[-limit:]
+    entries.reverse()
+    return {"count": len(entries), "requests": entries}
+
+def _get_errors_data(limit=100):
+    limit = min(limit, 200)
+    with _monitor_lock:
+        entries = list(_error_log)[-limit:]
+    entries.reverse()
+    return {"count": len(entries), "errors": entries}
+
+def _get_top_endpoints_data():
+    with _monitor_lock:
+        by_path = dict(_request_counts["by_path"])
+    sorted_paths = sorted(by_path.items(), key=lambda x: x[1], reverse=True)[:30]
+    return {"endpoints": [{"path": p, "count": c} for p, c in sorted_paths]}
+
+def _get_active_tokens_data():
+    with get_db() as conn:
+        tokens = conn.execute("""
+            SELECT id, mitarbeiter_name, token_type, is_active, created_at, last_used
+            FROM mobile_tokens ORDER BY last_used DESC NULLS LAST, created_at DESC
+        """).fetchall()
+    return {
+        "total": len(tokens),
+        "active": sum(1 for t in tokens if t["is_active"]),
+        "tokens": [dict(t) for t in tokens]
+    }
+
+def _get_nginx_data():
+    import subprocess
+    result = {"running": False, "connections": None, "config_test": None}
+    try:
+        proc = subprocess.run(["pgrep", "-c", "nginx"], capture_output=True, text=True, timeout=5)
+        result["running"] = proc.returncode == 0
+        result["worker_count"] = int(proc.stdout.strip()) if proc.returncode == 0 else 0
+    except Exception:
+        pass
+    try:
+        proc = subprocess.run(["nginx", "-t"], capture_output=True, text=True, timeout=5)
+        result["config_test"] = "ok" if proc.returncode == 0 else proc.stderr.strip()
+    except Exception:
+        pass
+    try:
+        proc = subprocess.run(["ss", "-tlnp"], capture_output=True, text=True, timeout=5)
+        nginx_ports = [line.strip() for line in proc.stdout.splitlines() if "nginx" in line]
+        result["listening_ports"] = nginx_ports
+    except Exception:
+        pass
+    return result
+
+def _get_services_data():
+    import subprocess
+    services = [
+        {"name": "Backend API", "port": 8510, "url": "http://127.0.0.1:8510/api/healthcheck"},
+        {"name": "Mobile App", "port": 5173, "url": "http://127.0.0.1:5173"},
+        {"name": "React Dashboard", "port": 5174, "url": "http://127.0.0.1:5174"},
+    ]
+    for svc in services:
+        try:
+            import urllib.request
+            req = urllib.request.Request(svc["url"], method="GET")
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                svc["status"] = "online"
+                svc["http_status"] = resp.status
+        except Exception as e:
+            svc["status"] = "offline"
+            svc["http_status"] = None
+            svc["error"] = str(e)[:100]
+        del svc["url"]
+    try:
+        proc = subprocess.run(["pgrep", "-c", "nginx"], capture_output=True, text=True, timeout=5)
+        services.append({"name": "Nginx", "port": 443,
+            "status": "online" if proc.returncode == 0 else "offline", "http_status": None})
+    except Exception:
+        services.append({"name": "Nginx", "port": 443, "status": "unknown", "http_status": None})
+    return {"services": services}
+
+
+@app.get("/api/monitoring/overview")
+def monitoring_overview(request: Request):
+    verify_dashboard_jwt(request)
+    return _get_overview_data()
+
+@app.get("/api/monitoring/requests")
+def monitoring_requests(request: Request, limit: int = 100):
+    verify_dashboard_jwt(request)
+    return _get_requests_data(limit)
+
+@app.get("/api/monitoring/errors")
+def monitoring_errors(request: Request, limit: int = 100):
+    verify_dashboard_jwt(request)
+    return _get_errors_data(limit)
+
+@app.get("/api/monitoring/top-endpoints")
+def monitoring_top_endpoints(request: Request):
+    verify_dashboard_jwt(request)
+    return _get_top_endpoints_data()
+
+@app.get("/api/monitoring/active-tokens")
+def monitoring_active_tokens(request: Request):
+    verify_dashboard_jwt(request)
+    return _get_active_tokens_data()
+
+@app.get("/api/monitoring/nginx")
+def monitoring_nginx(request: Request):
+    verify_dashboard_jwt(request)
+    return _get_nginx_data()
+
+@app.get("/api/monitoring/services")
+def monitoring_services(request: Request):
+    verify_dashboard_jwt(request)
+    return _get_services_data()
 
 
 if __name__ == "__main__":

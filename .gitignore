@@ -12,6 +12,7 @@ build/
 
 # Environment / Secrets
 .env
+.totp_secret
 
 # Node
 node_modules/
@@ -55,3 +56,4 @@ archive/
 
 # Claude settings (lokal)
 .claude/settings.local.json
+.env.local
