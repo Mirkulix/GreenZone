@@ -7,6 +7,12 @@ export default defineConfig({
   server: {
     port: 5174,
     host: '0.0.0.0',
-    allowedHosts: ['greenzone.hopto.org']
+    allowedHosts: ['greenzone.hopto.org'],
+    hmr: {
+      protocol: 'wss',
+      host: 'greenzone.hopto.org',
+      clientPort: 443,
+      path: '/dashboard/',
+    }
   }
 })

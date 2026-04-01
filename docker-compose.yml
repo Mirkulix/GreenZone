@@ -1,0 +1,26 @@
+version: '3.8'
+
+services:
+  greenzone:
+    build:
+      context: .
+      args:
+        VITE_API_KEY: ${VITE_API_KEY:-changeme}
+    container_name: greenzone
+    restart: unless-stopped
+    ports:
+      - "${PORT:-80}:80"
+    volumes:
+      - ./data:/app/data
+      - ./uploads:/app/uploads
+      - ./backups:/app/backups
+      - ./logs:/app/logs
+      - ./.env:/app/.env:ro
+    environment:
+      - TZ=Europe/Berlin
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8510/api/healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'greenzone-v2'
+const CACHE_NAME = 'greenzone-v3'
 
 self.addEventListener('install', (event) => {
   event.waitUntil(self.skipWaiting())

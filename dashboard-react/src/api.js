@@ -139,6 +139,7 @@ export const api = {
   monitoringTopEndpoints: () => request('/monitoring/top-endpoints'),
   monitoringActiveTokens: () => request('/monitoring/active-tokens'),
   monitoringNginx: () => request('/monitoring/nginx'),
+  monitoringSecurity: () => request('/monitoring/security'),
   monitoringServices: () => request('/monitoring/services'),
 
   // Map Annotations

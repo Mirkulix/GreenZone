@@ -86,24 +86,31 @@ do_start() {
     log_info "Backend starten (Port $PORT_BACKEND)..."
     cd "$ROOT"
     python3 -m uvicorn backend.main:app \
-        --host 0.0.0.0 --port $PORT_BACKEND \
+        --host 127.0.0.1 --port $PORT_BACKEND \
         > "$LOGDIR/backend.log" 2>&1 &
     echo $! >> "$PIDFILE"
 
     # Warten bis Backend bereit ist
     check_service "Backend API          :$PORT_BACKEND" "http://localhost:$PORT_BACKEND/api/healthcheck" 10
 
-    # 2. React Dashboard
+    # 2. React Dashboard (Production Build)
     log_info "React Dashboard starten (Port $PORT_DASHBOARD)..."
     cd "$ROOT/dashboard-react"
-    npx vite --host 0.0.0.0 --port $PORT_DASHBOARD \
+    # Build falls dist/ nicht existiert oder älter als src/
+    if [ ! -d "dist" ] || [ "$(find src -newer dist/index.html 2>/dev/null | head -1)" ]; then
+        npx vite build > /dev/null 2>&1
+    fi
+    npx vite preview --host 0.0.0.0 --port $PORT_DASHBOARD \
         > "$LOGDIR/dashboard.log" 2>&1 &
     echo $! >> "$PIDFILE"
 
-    # 3. Mobile Frontend
+    # 3. Mobile Frontend (Production Build)
     log_info "Mobile Frontend starten (Port $PORT_MOBILE)..."
     cd "$ROOT/frontend"
-    npx vite --host 0.0.0.0 --port $PORT_MOBILE \
+    if [ ! -d "dist" ] || [ "$(find src -newer dist/index.html 2>/dev/null | head -1)" ]; then
+        npx vite build > /dev/null 2>&1
+    fi
+    npx vite preview --host 0.0.0.0 --port $PORT_MOBILE \
         > "$LOGDIR/mobile.log" 2>&1 &
     echo $! >> "$PIDFILE"
 

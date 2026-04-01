@@ -14,8 +14,11 @@ import {
   Activity,
   TrendingUp,
   HelpCircle,
+  Sun,
+  Moon,
 } from 'lucide-react'
 import { api } from './api.js'
+import { useTheme, ThemeProvider } from './theme.jsx'
 import LoginPage from './LoginPage.jsx'
 import TabUebersicht from './tabs/TabUebersicht.jsx'
 import TabStatistik from './tabs/TabStatistik.jsx'
@@ -47,6 +50,7 @@ export default function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false)
   const [authChecking, setAuthChecking] = useState(true)
   const [activeTab, setActiveTab] = useState('uebersicht')
+  const { theme, toggle: toggleTheme, t } = useTheme()
   const [customers, setCustomers] = useState([])
   const [properties, setProperties] = useState([])
   const [contacts, setContacts] = useState([])
@@ -162,7 +166,7 @@ export default function App() {
 
   if (authChecking) {
     return (
-      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#111827', color: '#9ca3af' }}>
+      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--bg)', color: 'var(--text-muted)' }}>
         Laden...
       </div>
     )
@@ -249,7 +253,27 @@ export default function App() {
 
         <div style={{ flex: 1 }} />
 
-        <div className="sidebar-section" style={{ paddingBottom: '1rem' }}>
+        <div className="sidebar-section" style={{ paddingBottom: '1rem', display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <button
+            onClick={toggleTheme}
+            style={{
+              width: '100%',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 6,
+              padding: '0.5rem',
+              borderRadius: 6,
+              border: '1px solid var(--border)',
+              background: 'var(--bg-input)',
+              color: 'var(--text-muted)',
+              cursor: 'pointer',
+              fontSize: '0.85rem',
+            }}
+          >
+            {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
+            {theme === 'dark' ? 'Hell' : 'Dunkel'}
+          </button>
           <button
             onClick={handleLogout}
             style={{
@@ -260,9 +284,9 @@ export default function App() {
               gap: 6,
               padding: '0.5rem',
               borderRadius: 6,
-              border: '1px solid #374151',
+              border: '1px solid var(--border)',
               background: 'transparent',
-              color: '#9ca3af',
+              color: 'var(--text-muted)',
               cursor: 'pointer',
               fontSize: '0.85rem',
             }}

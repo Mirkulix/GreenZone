@@ -66,39 +66,27 @@ function App() {
       setWorkerName(cachedName)
     }
 
-    // Warten bis API-Key geladen ist, dann Token validieren
-    const validate = () => {
-      apiFetch(`${API_BASE}/auth/validate-token?token=${encodeURIComponent(tokenToValidate)}`)
-        .then(res => res.json())
-        .then(data => {
-          if (data.valid) {
-            setWorkerName(data.mitarbeiter_name)
-            localStorage.setItem('worker_name', data.mitarbeiter_name)
-            localStorage.setItem('mobile_token', tokenToValidate)
-            setAuthState('authenticated')
-            if (urlToken) {
-              window.history.replaceState({}, '', window.location.pathname)
-            }
-          } else {
-            localStorage.removeItem('mobile_token')
-            localStorage.removeItem('worker_name')
-            setAuthState('denied')
+    // Token validieren (API-Key wird automatisch durch fetch-Wrapper in main.jsx gesetzt)
+    apiFetch(`${API_BASE}/auth/validate-token?token=${encodeURIComponent(tokenToValidate)}`)
+      .then(res => res.json())
+      .then(data => {
+        if (data.valid) {
+          setWorkerName(data.mitarbeiter_name)
+          localStorage.setItem('worker_name', data.mitarbeiter_name)
+          localStorage.setItem('mobile_token', tokenToValidate)
+          setAuthState('authenticated')
+          if (urlToken) {
+            window.history.replaceState({}, '', window.location.pathname)
           }
-        })
-        .catch(() => {
+        } else {
+          localStorage.removeItem('mobile_token')
+          localStorage.removeItem('worker_name')
           setAuthState('denied')
-        })
-    }
-
-    // Kurz warten bis API-Key da ist (loadApiKey läuft parallel in main.jsx)
-    import('./config').then(({ getApiKey }) => {
-      if (getApiKey()) {
-        validate()
-      } else {
-        // API-Key noch nicht da, kurz warten und nochmal
-        setTimeout(validate, 300)
-      }
-    })
+        }
+      })
+      .catch(() => {
+        setAuthState('denied')
+      })
   }, [])
 
   useEffect(() => {

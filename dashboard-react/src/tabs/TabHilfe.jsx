@@ -421,6 +421,65 @@ Die App kann als PWA auf dem Homescreen installiert werden:
 - Maximal 30 Backups werden aufbewahrt
     `
   },
+  {
+    id: 'installation',
+    title: 'Installation',
+    icon: HardDrive,
+    color: '#64748b',
+    content: `
+## Installation
+
+GreenZone kann auf zwei Arten betrieben werden:
+
+### Option 1: Direkt auf Linux-Server
+
+Voraussetzungen: Python 3.11+, Node.js 18+, Nginx, SQLite3
+
+1. Repository klonen: \`git clone https://github.com/Mirkulix/GreenZone.git\`
+2. Python-Pakete installieren: \`pip install -r requirements.txt\`
+3. Node-Pakete installieren: \`cd dashboard-react && npm install && cd ../frontend && npm install\`
+4. \`.env\` Datei anlegen (siehe README)
+5. System starten: \`./scripts/start.sh start\`
+
+**Befehle:**
+- \`./scripts/start.sh start\` — Alle Dienste starten
+- \`./scripts/start.sh stop\` — Alle Dienste stoppen
+- \`./scripts/start.sh restart\` — Neustart
+- \`./scripts/start.sh status\` — Status anzeigen
+- \`./scripts/start.sh logs backend\` — Logs anzeigen
+
+### Option 2: Docker
+
+Voraussetzungen: Docker + Docker Compose
+
+1. Repository klonen
+2. \`.env\` Datei anlegen mit API_KEY, JWT_SECRET, SUPERUSER_PASSWORD
+3. Starten: \`docker-compose up -d\`
+4. Öffnen: \`http://localhost/dashboard/\`
+
+**Docker-Befehle:**
+- \`docker-compose up -d\` — Container starten
+- \`docker-compose down\` — Container stoppen
+- \`docker-compose up -d --build\` — Neu bauen und starten
+- \`docker-compose logs -f\` — Logs anzeigen
+
+**Persistente Daten (Volumes):**
+- \`./data/\` — Datenbank (Master.db)
+- \`./uploads/\` — Hochgeladene Fotos
+- \`./backups/\` — Backup-Dateien
+- \`./.env\` — Konfiguration und Secrets
+
+**Wichtig:** Die Datenbank und Fotos liegen in Volumes außerhalb des Containers. Bei Container-Updates bleiben alle Daten erhalten.
+
+### .env Datei (Pflichtfelder)
+
+- **API_KEY** — Zufälliger Schlüssel für API-Zugriff
+- **JWT_SECRET** — Zufälliger Schlüssel für Token-Signierung
+- **SUPERUSER_USERNAME** — Admin-Benutzername
+- **SUPERUSER_PASSWORD** — Admin-Passwort
+- **ALLOWED_ORIGINS** — Erlaubte Domains (kommagetrennt)
+    `
+  },
 ]
 
 export default function TabHilfe() {

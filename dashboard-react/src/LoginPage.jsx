@@ -43,9 +43,9 @@ export default function LoginPage({ onLogin }) {
     width: '100%',
     padding: '0.6rem 0.75rem',
     borderRadius: 6,
-    border: '1px solid #374151',
-    background: '#111827',
-    color: '#f3f4f6',
+    border: '1px solid var(--border)',
+    background: 'var(--bg-input)',
+    color: 'var(--text)',
     fontSize: '1rem',
     marginBottom: '1rem',
     boxSizing: 'border-box',
@@ -57,19 +57,20 @@ export default function LoginPage({ onLogin }) {
       display: 'flex',
       alignItems: 'center',
       justifyContent: 'center',
-      background: '#111827',
+      background: 'var(--bg)',
     }}>
       <form onSubmit={handleSubmit} style={{
-        background: '#1f2937',
+        background: 'var(--bg-card)',
         borderRadius: 12,
         padding: '2.5rem 2rem',
         width: 360,
-        boxShadow: '0 8px 32px rgba(0,0,0,0.4)',
+        boxShadow: '0 8px 32px rgba(0,0,0,0.2)',
+        border: '1px solid var(--border)',
       }}>
-        <h1 style={{ color: '#10b981', textAlign: 'center', marginBottom: 8, fontSize: '1.5rem' }}>
+        <h1 style={{ color: 'var(--accent)', textAlign: 'center', marginBottom: 8, fontSize: '1.5rem' }}>
           GreenZone
         </h1>
-        <p style={{ color: '#9ca3af', textAlign: 'center', marginBottom: '1.5rem', fontSize: '0.875rem' }}>
+        <p style={{ color: 'var(--text-muted)', textAlign: 'center', marginBottom: '1.5rem', fontSize: '0.875rem' }}>
           Dashboard Login
         </p>
 
@@ -86,7 +87,7 @@ export default function LoginPage({ onLogin }) {
 
         {!needs2FA ? (
           <>
-            <label style={{ color: '#d1d5db', fontSize: '0.875rem', display: 'block', marginBottom: 4 }}>
+            <label style={{ color: 'var(--text-secondary)', fontSize: '0.875rem', display: 'block', marginBottom: 4 }}>
               Benutzername
             </label>
             <input
@@ -98,7 +99,7 @@ export default function LoginPage({ onLogin }) {
               style={inputStyle}
             />
 
-            <label style={{ color: '#d1d5db', fontSize: '0.875rem', display: 'block', marginBottom: 4 }}>
+            <label style={{ color: 'var(--text-secondary)', fontSize: '0.875rem', display: 'block', marginBottom: 4 }}>
               Passwort
             </label>
             <input

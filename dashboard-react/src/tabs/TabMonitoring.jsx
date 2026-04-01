@@ -171,6 +171,9 @@ export default function TabMonitoring() {
         </div>
       </Card>
 
+      {/* Sicherheit / Angriffe */}
+      <SecurityCard />
+
       {/* System-Metriken + Uptime */}
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
         {/* System */}
@@ -437,6 +440,183 @@ export default function TabMonitoring() {
       {/* Audit-Log */}
       <AuditLogCard />
     </div>
+  )
+}
+
+
+const COUNTRY_FLAGS = {
+  RU:'🇷🇺', CN:'🇨🇳', US:'🇺🇸', DE:'🇩🇪', FR:'🇫🇷', NL:'🇳🇱', GB:'🇬🇧', RO:'🇷🇴',
+  ID:'🇮🇩', KR:'🇰🇷', IN:'🇮🇳', BR:'🇧🇷', TM:'🇹🇲', CH:'🇨🇭', VN:'🇻🇳', UA:'🇺🇦',
+  PL:'🇵🇱', JP:'🇯🇵', MU:'🇲🇺', SG:'🇸🇬', HK:'🇭🇰', TW:'🇹🇼', IR:'🇮🇷', PK:'🇵🇰',
+}
+
+const ATTACK_COLORS = {
+  'ssh-bf': '#ef4444', 'ssh-time-based-bf': '#f87171', 'ssh-slow-bf': '#fca5a5',
+  'ssh-time-based-bf_user-enum': '#fb923c',
+  'http-cve-2021-41773': '#f59e0b', 'http-cve-2021-42013': '#fbbf24',
+  'http-cve-probing': '#eab308', 'http-probing': '#a3e635',
+  'http-sensitive-files': '#22d3ee', 'http-bad-user-agent': '#67e8f9',
+  'http-admin-interface-probing': '#818cf8', 'http-open-proxy': '#a78bfa',
+  'nginx-req-limit-exceeded': '#c084fc', 'CVE-2017-9841': '#e879f9',
+}
+
+function SecurityCard() {
+  const [data, setData] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [showAlerts, setShowAlerts] = useState(false)
+
+  useEffect(() => {
+    api.monitoringSecurity().then(d => { setData(d); setLoading(false) }).catch(() => setLoading(false))
+  }, [])
+
+  if (loading || !data) return null
+
+  return (
+    <Card title={`Sicherheit — ${data.active_bans} aktive Sperren, ${data.total_alerts} Angriffe erkannt`} icon={Shield}>
+      {/* KPI Zeile */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 12, marginBottom: 16 }}>
+        <div style={{ textAlign: 'center', padding: 14, background: '#111827', borderRadius: 8, border: '1px solid #1e293b' }}>
+          <div style={{ color: '#ef4444', fontSize: 28, fontWeight: 700 }}>{data.active_bans}</div>
+          <div style={{ color: '#6b7280', fontSize: 11 }}>Aktive Sperren</div>
+        </div>
+        <div style={{ textAlign: 'center', padding: 14, background: '#111827', borderRadius: 8, border: '1px solid #1e293b' }}>
+          <div style={{ color: '#f59e0b', fontSize: 28, fontWeight: 700 }}>{data.total_alerts}</div>
+          <div style={{ color: '#6b7280', fontSize: 11 }}>Angriffe erkannt</div>
+        </div>
+        <div style={{ textAlign: 'center', padding: 14, background: '#111827', borderRadius: 8, border: '1px solid #1e293b' }}>
+          <div style={{ color: '#3b82f6', fontSize: 28, fontWeight: 700 }}>{data.top_countries?.length || 0}</div>
+          <div style={{ color: '#6b7280', fontSize: 11 }}>Herkunftsländer</div>
+        </div>
+      </div>
+
+      {/* Zwei Spalten: Länder + Angriffstypen */}
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16, marginBottom: 16 }}>
+        {/* Herkunftsländer */}
+        <div>
+          <div style={{ color: '#9ca3af', fontSize: 12, fontWeight: 600, marginBottom: 8 }}>Angriffe nach Land</div>
+          {(data.top_countries || []).length === 0 ? (
+            <div style={{ color: '#22c55e', fontSize: 12 }}>Keine Angriffe</div>
+          ) : (
+            <div style={{ maxHeight: 200, overflowY: 'auto' }}>
+              {data.top_countries.map((c, i) => {
+                const maxVal = data.top_countries[0]?.count || 1
+                return (
+                  <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 0', borderBottom: '1px solid #111827' }}>
+                    <span style={{ fontSize: 16, width: 24, textAlign: 'center' }}>{COUNTRY_FLAGS[c.country] || '🌍'}</span>
+                    <span style={{ color: '#e5e7eb', fontSize: 12, width: 30 }}>{c.country}</span>
+                    <div style={{ flex: 1, height: 6, background: '#374151', borderRadius: 3, overflow: 'hidden' }}>
+                      <div style={{ width: `${(c.count / maxVal) * 100}%`, height: '100%', background: '#ef4444', borderRadius: 3 }} />
+                    </div>
+                    <span style={{ color: '#f87171', fontSize: 12, fontWeight: 700, minWidth: 24, textAlign: 'right' }}>{c.count}</span>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Angriffstypen */}
+        <div>
+          <div style={{ color: '#9ca3af', fontSize: 12, fontWeight: 600, marginBottom: 8 }}>Angriffstypen</div>
+          {(data.top_reasons || []).length === 0 ? (
+            <div style={{ color: '#22c55e', fontSize: 12 }}>Keine Angriffe</div>
+          ) : (
+            <div style={{ maxHeight: 200, overflowY: 'auto' }}>
+              {data.top_reasons.map((r, i) => {
+                const maxVal = data.top_reasons[0]?.count || 1
+                const color = ATTACK_COLORS[r.reason] || '#6b7280'
+                return (
+                  <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 0', borderBottom: '1px solid #111827' }}>
+                    <span style={{ color: '#d1d5db', fontSize: 11, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{r.reason}</span>
+                    <div style={{ width: 60, height: 6, background: '#374151', borderRadius: 3, overflow: 'hidden', flexShrink: 0 }}>
+                      <div style={{ width: `${(r.count / maxVal) * 100}%`, height: '100%', background: color, borderRadius: 3 }} />
+                    </div>
+                    <span style={{ color, fontSize: 12, fontWeight: 700, minWidth: 24, textAlign: 'right' }}>{r.count}</span>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Aktive Sperren */}
+      {data.decisions?.length > 0 && (
+        <div style={{ marginBottom: 16 }}>
+          <div style={{ color: '#9ca3af', fontSize: 12, fontWeight: 600, marginBottom: 8 }}>Aktuell gesperrte IPs</div>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            {data.decisions.map((d, i) => (
+              <div key={i} style={{
+                padding: '4px 10px', borderRadius: 4, background: '#7f1d1d', border: '1px solid #991b1b',
+                fontSize: 11, display: 'flex', alignItems: 'center', gap: 6,
+              }}>
+                <span style={{ color: '#fca5a5', fontFamily: 'monospace' }}>{d.ip}</span>
+                <span style={{ fontSize: 14 }}>{COUNTRY_FLAGS[d.country] || ''}</span>
+                <span style={{ color: '#f87171', fontSize: 10 }}>{(d.reason || '').replace('crowdsecurity/', '')}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Letzte Angriffe (aufklappbar) */}
+      <div>
+        <button onClick={() => setShowAlerts(!showAlerts)} style={{
+          display: 'flex', alignItems: 'center', gap: 6, padding: '6px 12px', borderRadius: 5,
+          border: '1px solid #374151', background: '#111827', color: '#9ca3af', cursor: 'pointer', fontSize: 12,
+        }}>
+          {showAlerts ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          Letzte {data.alerts?.length || 0} Angriffe {showAlerts ? 'ausblenden' : 'anzeigen'}
+        </button>
+
+        {showAlerts && data.alerts?.length > 0 && (
+          <div style={{ maxHeight: 350, overflowY: 'auto', marginTop: 8 }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11 }}>
+              <thead>
+                <tr style={{ borderBottom: '1px solid #374151', position: 'sticky', top: 0, background: '#1f2937' }}>
+                  <th style={{ textAlign: 'left', padding: '6px 8px', color: '#9ca3af' }}>Zeit</th>
+                  <th style={{ textAlign: 'left', padding: '6px 8px', color: '#9ca3af' }}>IP</th>
+                  <th style={{ textAlign: 'left', padding: '6px 8px', color: '#9ca3af' }}>Land</th>
+                  <th style={{ textAlign: 'left', padding: '6px 8px', color: '#9ca3af' }}>Angriff</th>
+                  <th style={{ textAlign: 'left', padding: '6px 8px', color: '#9ca3af' }}>Provider</th>
+                  <th style={{ textAlign: 'center', padding: '6px 8px', color: '#9ca3af' }}>Events</th>
+                  <th style={{ textAlign: 'center', padding: '6px 8px', color: '#9ca3af' }}>Gebannt</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.alerts.map((a, i) => (
+                  <tr key={i} style={{ borderBottom: '1px solid #111827' }}>
+                    <td style={{ padding: '4px 8px', color: '#6b7280', fontFamily: 'monospace', whiteSpace: 'nowrap', fontSize: 10 }}>
+                      {(a.created_at || '').replace('T', ' ').substring(0, 19)}
+                    </td>
+                    <td style={{ padding: '4px 8px', color: '#e5e7eb', fontFamily: 'monospace' }}>{a.ip}</td>
+                    <td style={{ padding: '4px 8px' }}>
+                      <span style={{ fontSize: 14, marginRight: 4 }}>{COUNTRY_FLAGS[a.country] || '🌍'}</span>
+                      <span style={{ color: '#9ca3af', fontSize: 11 }}>{a.country}</span>
+                    </td>
+                    <td style={{ padding: '4px 8px' }}>
+                      <Badge color={ATTACK_COLORS[(a.reason || '').replace('crowdsecurity/', '')] || '#6b7280'}>
+                        {(a.reason || '').replace('crowdsecurity/', '')}
+                      </Badge>
+                    </td>
+                    <td style={{ padding: '4px 8px', color: '#6b7280', fontSize: 10, maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {a.as_info || '-'}
+                    </td>
+                    <td style={{ padding: '4px 8px', textAlign: 'center', color: '#f59e0b', fontWeight: 600 }}>{a.events_count}</td>
+                    <td style={{ padding: '4px 8px', textAlign: 'center' }}>
+                      {a.has_decision
+                        ? <span style={{ color: '#ef4444', fontWeight: 700 }}>Ja</span>
+                        : <span style={{ color: '#6b7280' }}>Nein</span>
+                      }
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </Card>
   )
 }
 

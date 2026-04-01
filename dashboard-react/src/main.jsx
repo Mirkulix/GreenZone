@@ -2,6 +2,7 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.jsx'
+import { ThemeProvider } from './theme.jsx'
 
 // API-Key wird beim Build eingebettet (nicht mehr vom Server geladen)
 const API_KEY = import.meta.env.VITE_API_KEY || ''
@@ -23,6 +24,8 @@ window.fetch = function(url, options = {}) {
 
 createRoot(document.getElementById('root')).render(
   <StrictMode>
-    <App />
+    <ThemeProvider>
+      <App />
+    </ThemeProvider>
   </StrictMode>,
 )

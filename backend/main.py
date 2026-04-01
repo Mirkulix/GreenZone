@@ -3093,9 +3093,8 @@ class MapPositionUpdate(BaseModel):
 
 
 @app.get("/api/map_annotations/{liegenschaft_id}")
-def get_map_annotations(liegenschaft_id: int, request: Request):
-    """Alle Annotationen für eine Liegenschaft."""
-    verify_dashboard_jwt(request)
+def get_map_annotations(liegenschaft_id: int):
+    """Alle Annotationen für eine Liegenschaft (API-Key geschützt, kein JWT nötig)."""
     with get_db() as conn:
         rows = conn.execute(
             "SELECT * FROM map_annotations WHERE liegenschaft_id = ? ORDER BY id", (liegenschaft_id,)
@@ -3116,9 +3115,8 @@ def get_map_annotations(liegenschaft_id: int, request: Request):
 
 
 @app.get("/api/map_annotations_bulk")
-def get_map_annotations_bulk(request: Request, kunden_id: int = 0):
-    """Alle Annotationen (optional gefiltert nach Kunde)."""
-    verify_dashboard_jwt(request)
+def get_map_annotations_bulk(kunden_id: int = 0):
+    """Alle Annotationen (optional gefiltert nach Kunde). API-Key geschützt."""
     with get_db() as conn:
         if kunden_id:
             rows = conn.execute("""
@@ -3367,6 +3365,90 @@ def _get_services_data():
     except Exception:
         services.append({"name": "Nginx", "port": 443, "status": "unknown", "http_status": None})
     return {"services": services}
+
+
+@app.get("/api/monitoring/security")
+def monitoring_security(request: Request):
+    """CrowdSec Sicherheitsdaten: Angriffe, Sperren, Herkunftsländer."""
+    verify_dashboard_jwt(request)
+    import subprocess
+
+    result = {"alerts": [], "decisions": [], "stats_by_country": {}, "stats_by_reason": {}, "total_alerts": 0, "active_bans": 0}
+
+    # Aktive Sperren
+    try:
+        proc = subprocess.run(
+            ["cscli", "decisions", "list", "-o", "json"],
+            capture_output=True, text=True, timeout=10
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            decisions = json.loads(proc.stdout)
+            if decisions:
+                result["decisions"] = [{
+                    "id": d.get("id"),
+                    "ip": d.get("value"),
+                    "reason": d.get("scenario"),
+                    "action": d.get("type"),
+                    "country": d.get("origin", {}).get("country", "") if isinstance(d.get("origin"), dict) else "",
+                    "duration": d.get("duration"),
+                    "created_at": d.get("created_at", ""),
+                } for d in (decisions if isinstance(decisions, list) else [])]
+                result["active_bans"] = len(result["decisions"])
+    except Exception:
+        pass
+
+    # Alerts (letzte Angriffe) — cscli alerts list als text parsen
+    try:
+        proc = subprocess.run(
+            ["cscli", "alerts", "list", "--limit", "50", "-o", "json"],
+            capture_output=True, text=True, timeout=10
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            alerts = json.loads(proc.stdout)
+            if alerts and isinstance(alerts, list):
+                for a in alerts:
+                    country = ""
+                    as_info = ""
+                    ip = ""
+                    if a.get("source"):
+                        country = a["source"].get("cn", "")
+                        as_info = a["source"].get("as_name", "")
+                        ip = a["source"].get("ip") or a["source"].get("value", "")
+                    alert_entry = {
+                        "id": a.get("id"),
+                        "ip": ip,
+                        "reason": a.get("scenario", ""),
+                        "country": country,
+                        "as_info": as_info,
+                        "events_count": a.get("events_count", 0),
+                        "created_at": a.get("created_at", ""),
+                        "has_decision": bool(a.get("decisions")),
+                    }
+                    result["alerts"].append(alert_entry)
+
+                    # Statistik nach Land
+                    if country:
+                        result["stats_by_country"][country] = result["stats_by_country"].get(country, 0) + 1
+                    # Statistik nach Angriffstyp
+                    reason_short = (a.get("scenario") or "").replace("crowdsecurity/", "")
+                    if reason_short:
+                        result["stats_by_reason"][reason_short] = result["stats_by_reason"].get(reason_short, 0) + 1
+
+                result["total_alerts"] = len(alerts)
+    except Exception:
+        pass
+
+    # Sortierte Listen
+    result["top_countries"] = sorted(
+        [{"country": k, "count": v} for k, v in result["stats_by_country"].items()],
+        key=lambda x: -x["count"]
+    )
+    result["top_reasons"] = sorted(
+        [{"reason": k, "count": v} for k, v in result["stats_by_reason"].items()],
+        key=lambda x: -x["count"]
+    )
+
+    return result
 
 
 @app.get("/api/monitoring/overview")
