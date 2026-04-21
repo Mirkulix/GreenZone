@@ -13,6 +13,7 @@ LOGDIR="$ROOT/logs"
 PORT_BACKEND=8510
 PORT_DASHBOARD=5174
 PORT_MOBILE=5173
+PORT_SORTIERER=5175
 
 # Farben
 GREEN='\033[0;32m'
@@ -114,6 +115,18 @@ do_start() {
         > "$LOGDIR/mobile.log" 2>&1 &
     echo $! >> "$PIDFILE"
 
+    # 4. Sortierer (Production Build)
+    log_info "Sortierer starten (Port $PORT_SORTIERER)..."
+    cd "$ROOT/sortierer"
+    if [ -d "src" ]; then
+        if [ ! -d "dist" ] || [ "$(find src -newer dist/index.html 2>/dev/null | head -1)" ]; then
+            npx vite build > /dev/null 2>&1
+        fi
+        npx vite preview --host 0.0.0.0 --port $PORT_SORTIERER \
+            > "$LOGDIR/sortierer.log" 2>&1 &
+        echo $! >> "$PIDFILE"
+    fi
+
     # Health-Checks
     echo ""
     echo -e "  ${CYAN}── Health-Checks ──────────────────────────────${NC}"
@@ -121,6 +134,7 @@ do_start() {
 
     check_service "React Dashboard      :$PORT_DASHBOARD" "http://localhost:$PORT_DASHBOARD" 15
     check_service "Mobile Frontend      :$PORT_MOBILE" "http://localhost:$PORT_MOBILE" 15
+    check_service "Sortierer            :$PORT_SORTIERER" "http://localhost:$PORT_SORTIERER" 15
 
     echo ""
     echo -e "${GREEN}  ╔═══════════════════════════════════════════════╗${NC}"
@@ -152,6 +166,7 @@ do_stop_quiet() {
     kill_port $PORT_BACKEND
     kill_port $PORT_DASHBOARD
     kill_port $PORT_MOBILE
+    kill_port $PORT_SORTIERER
 }
 
 do_stop() {

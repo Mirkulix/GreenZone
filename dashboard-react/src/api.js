@@ -142,6 +142,31 @@ export const api = {
   monitoringSecurity: () => request('/monitoring/security'),
   monitoringServices: () => request('/monitoring/services'),
 
+  // Sortierung (DataMasterSort)
+  sortInit: () => request('/sort/init', { method: 'POST' }),
+  sortTree: () => request('/sort/tree'),
+  sortMove: (type, id, new_parent_id) => request('/sort/move', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ type, id, new_parent_id })
+  }),
+  sortCheck: () => request('/sort/check'),
+  sortDiff: () => request('/sort/diff'),
+  sortCreate: (type, parent_id, fields) => request('/sort/create', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ type, parent_id, fields })
+  }),
+  sortBulkEdit: (kategorie, aufgabe, kunden_id, fields) => request('/sort/bulk-edit', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kategorie, aufgabe, kunden_id, fields })
+  }),
+  sortEdit: (type, id, fields) => request('/sort/edit', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ type, id, fields })
+  }),
+  sortDelete: (type, id) => request(`/sort/delete?type=${type}&id=${id}`, { method: 'DELETE' }),
+  sortApply: () => request('/sort/apply', { method: 'POST' }),
+  sortReset: () => request('/sort/reset', { method: 'POST' }),
+
   // Map Annotations
   getMapAnnotations: (lid) => request(`/map_annotations/${lid}`),
   getMapAnnotationsBulk: (kundenId) => request(`/map_annotations_bulk${kundenId ? '?kunden_id=' + kundenId : ''}`),

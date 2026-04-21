@@ -30,6 +30,7 @@ import TabQRCode from './tabs/TabQRCode.jsx'
 import TabMonitoring from './tabs/TabMonitoring.jsx'
 import TabControlling from './tabs/TabControlling.jsx'
 import TabKarte from './tabs/TabKarte.jsx'
+import TabSortierung from './tabs/TabSortierung.jsx'
 import TabHilfe from './tabs/TabHilfe.jsx'
 
 const TABS = [
@@ -41,6 +42,7 @@ const TABS = [
   { key: 'backup', label: 'Backup', icon: HardDrive },
   { key: 'qrcode', label: 'QR-Codes', icon: QrCode },
   { key: 'karte', label: 'Karte', icon: MapPin },
+  { key: 'sortierung', label: 'Sortierung', icon: Database },
   { key: 'controlling', label: 'Controlling', icon: TrendingUp },
   { key: 'monitoring', label: 'Monitoring', icon: Activity },
   { key: 'hilfe', label: 'Hilfe', icon: HelpCircle },
@@ -151,6 +153,8 @@ export default function App() {
         return <TabBackup {...ctx} />
       case 'qrcode':
         return <TabQRCode />
+      case 'sortierung':
+        return <TabSortierung />
       case 'karte':
         return <TabKarte />
       case 'controlling':

@@ -20,6 +20,7 @@ import hashlib
 import bcrypt
 import jwt
 import pyotp
+from cryptography.fernet import Fernet
 from contextlib import contextmanager
 import urllib.request
 import urllib.parse
@@ -84,6 +85,36 @@ def _verify_password(password: str, hashed: str) -> bool:
         return bcrypt.checkpw(password.encode(), hashed.encode())
     # Fallback: alter SHA256-Hash (Migration)
     return hashlib.sha256(password.encode()).hexdigest() == hashed
+
+# ─── Token-Verschlüsselung (Fernet) ──────────────────────────────────────────
+_ENCRYPT_KEY = _env_vars.get("ENCRYPT_KEY", "")
+if not _ENCRYPT_KEY:
+    # Beim ersten Start automatisch generieren und in .env speichern
+    _ENCRYPT_KEY = Fernet.generate_key().decode()
+    with open(_env_path, 'a') as f:
+        f.write(f"\n# Verschlüsselungsschlüssel für OAuth-Tokens\nENCRYPT_KEY={_ENCRYPT_KEY}\n")
+    logger.info("ENCRYPT_KEY generiert und in .env gespeichert")
+
+_fernet = Fernet(_ENCRYPT_KEY.encode() if isinstance(_ENCRYPT_KEY, str) else _ENCRYPT_KEY)
+
+
+def _encrypt(plaintext: str) -> str:
+    """Verschlüsselt einen String mit Fernet (AES-128-CBC)."""
+    if not plaintext:
+        return ""
+    return _fernet.encrypt(plaintext.encode()).decode()
+
+
+def _decrypt(ciphertext: str) -> str:
+    """Entschlüsselt einen Fernet-verschlüsselten String."""
+    if not ciphertext:
+        return ""
+    try:
+        return _fernet.decrypt(ciphertext.encode()).decode()
+    except Exception:
+        # Fallback: wenn der Wert noch nicht verschlüsselt ist (Migration)
+        return ciphertext
+
 
 # ─── Rate-Limiting ──────────────────────────────────────────────────────────
 _rate_limit_lock = threading.Lock()
@@ -1574,8 +1605,8 @@ def _save_oauth_tokens(provider, client_id, tenant_id, result, user_email="", us
             user_email=excluded.user_email, user_name=excluded.user_name,
             scopes=excluded.scopes, updated_at=excluded.updated_at
     """, (provider, client_id, tenant_id,
-          result.get("access_token", ""),
-          result.get("refresh_token", ""),
+          _encrypt(result.get("access_token", "")),
+          _encrypt(result.get("refresh_token", "")),
           expiry, user_email, user_name,
           json.dumps(MS_SCOPES), now))
     conn.commit()
@@ -1588,19 +1619,23 @@ def _get_fresh_access_token():
     if not oauth or not oauth.get("refresh_token"):
         return None, "Kein OAuth-Token vorhanden"
 
+    # Tokens entschlüsseln
+    access_token = _decrypt(oauth.get("access_token", ""))
+    refresh_token = _decrypt(oauth.get("refresh_token", ""))
+
     # Pruefen ob Token noch gueltig
     from datetime import datetime as dt
     try:
         expiry = dt.strptime(oauth["token_expiry"], '%Y-%m-%d %H:%M:%S')
         if dt.now() < expiry:
-            return oauth["access_token"], None
+            return access_token, None
     except Exception:
         pass
 
     # Token refreshen mit MSAL
     client_id = oauth.get("client_id") or MS_DEFAULT_CLIENT_ID
     tenant_id = oauth.get("tenant_id") or "common"
-    client_secret = oauth.get("client_secret") or ""
+    client_secret = _decrypt(oauth.get("client_secret", ""))
     authority = MS_AUTHORITY.format(tenant=tenant_id)
 
     if client_secret:
@@ -1608,8 +1643,8 @@ def _get_fresh_access_token():
     else:
         app_msal = msal.PublicClientApplication(client_id, authority=authority)
     result = app_msal.acquire_token_by_refresh_token(
-        oauth["refresh_token"],
-        scopes=MS_SCOPES[:1]  # nur SMTP.Send
+        refresh_token,
+        scopes=MS_SCOPES[:1]
     )
 
     if "access_token" in result:
@@ -1642,7 +1677,7 @@ def save_oauth_config(body: OAuthConfigRequest):
             client_id=excluded.client_id, tenant_id=excluded.tenant_id,
             client_secret_id=excluded.client_secret_id, client_secret=excluded.client_secret,
             user_email=excluded.user_email, updated_at=excluded.updated_at
-    """, (body.client_id, body.tenant_id, body.client_secret_id, body.client_secret, body.user_email, now))
+    """, (body.client_id, body.tenant_id, body.client_secret_id, _encrypt(body.client_secret), body.user_email, now))
     conn.commit()
     conn.close()
 
@@ -1720,7 +1755,7 @@ def start_microsoft_oauth(tenant_id: str = "common", client_id: str = ""):
     oauth_cfg = _get_oauth_config()
     cid = client_id or (oauth_cfg.get("client_id") if oauth_cfg else "") or MS_DEFAULT_CLIENT_ID
     tid = tenant_id if tenant_id != "common" else (oauth_cfg.get("tenant_id") if oauth_cfg else "") or "common"
-    secret = (oauth_cfg.get("client_secret") if oauth_cfg else "") or ""
+    secret = _decrypt((oauth_cfg.get("client_secret") if oauth_cfg else "") or "")
     authority = MS_AUTHORITY.format(tenant=tid)
 
     try:
@@ -1885,7 +1920,7 @@ def microsoft_oauth_direct_login(request: Request, email: str = "", password: st
 
     cid = oauth_cfg["client_id"]
     tid = oauth_cfg.get("tenant_id") or "common"
-    secret = oauth_cfg.get("client_secret") or ""
+    secret = _decrypt(oauth_cfg.get("client_secret") or "")
     user_email = email or oauth_cfg.get("user_email", "")
 
     if not user_email or not password:
@@ -2991,6 +3026,9 @@ ALLOWED_TABLES = {
     "mail_historie", "mitarbeiter_profile", "mail_oauth", "map_annotations", "audit_log"
 }
 
+# Felder die in der Raw-Table API nicht angezeigt werden dürfen
+_SENSITIVE_FIELDS = {"password_hash", "totp_secret", "access_token", "refresh_token", "client_secret"}
+
 @app.get("/api/raw_table/{table}")
 def get_raw_table(table: str):
     if table not in ALLOWED_TABLES:
@@ -3000,7 +3038,14 @@ def get_raw_table(table: str):
         cursor.execute(f"PRAGMA table_info({table})")
         columns = [{"name": row["name"], "type": row["type"], "notnull": row["notnull"], "pk": row["pk"]} for row in cursor.fetchall()]
         cursor.execute(f"SELECT * FROM {table} ORDER BY id DESC LIMIT 500")
-        rows = [dict(row) for row in cursor.fetchall()]
+        rows = []
+        for row in cursor.fetchall():
+            d = dict(row)
+            # Sensible Felder maskieren
+            for field in _SENSITIVE_FIELDS:
+                if field in d and d[field]:
+                    d[field] = "****"
+            rows.append(d)
     return {"table": table, "columns": columns, "rows": rows, "count": len(rows)}
 
 @app.get("/api/db/schema")
@@ -3071,6 +3116,544 @@ def delete_raw_row(table: str, row_id: int):
         cursor.execute(f"DELETE FROM {table} WHERE id = ?", (row_id,))
         conn.commit()
     return {"ok": True, "deleted": row_id}
+
+
+# ─── SORTIERUNGSTOOL (DataMasterSort) ─────────────────────────────────────────
+SORT_DB_PATH = os.path.join(os.path.dirname(DB_PATH), "DataMasterSort.db")
+
+
+def _get_sort_db():
+    """Verbindung zur Sortierungs-Kopie."""
+    conn = sqlite3.connect(SORT_DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    return conn
+
+
+def _build_tree(conn):
+    """Baut den kompletten Baum: Kunden → Liegenschaften → Leistungen + Kontakte."""
+    kunden = [dict(r) for r in conn.execute("SELECT * FROM kunden ORDER BY name").fetchall()]
+    liegenschaften = [dict(r) for r in conn.execute("SELECT * FROM liegenschaften ORDER BY belegenheit").fetchall()]
+    leistungen = [dict(r) for r in conn.execute("SELECT * FROM leistungen ORDER BY kategorie, aufgabe").fetchall()]
+    kontakte = [dict(r) for r in conn.execute("SELECT * FROM kontakte ORDER BY name").fetchall()]
+
+    for k in kunden:
+        k["liegenschaften"] = []
+        k["kontakte"] = [c for c in kontakte if c["kunden_id"] == k["id"] and not c.get("liegenschaft_id")]
+        k["_count_lieg"] = 0
+
+    lieg_map = {}
+    for l in liegenschaften:
+        l["leistungen"] = [le for le in leistungen if le["liegenschaft_id"] == l["id"]]
+        l["kontakte"] = [c for c in kontakte if c.get("liegenschaft_id") == l["id"]]
+        l["_count_leist"] = len(l["leistungen"])
+        lieg_map[l["id"]] = l
+
+    for l in liegenschaften:
+        for k in kunden:
+            if l["kunden_id"] == k["id"]:
+                k["liegenschaften"].append(l)
+                k["_count_lieg"] += 1
+                break
+
+    return kunden
+
+
+def _check_integrity(conn):
+    """Prüft die Integrität der Sortierungs-DB."""
+    checks = []
+
+    # Alle Liegenschaften haben gültigen kunden_id
+    orphan_lieg = conn.execute("""
+        SELECT l.id, l.belegenheit FROM liegenschaften l
+        LEFT JOIN kunden k ON l.kunden_id = k.id WHERE k.id IS NULL
+    """).fetchall()
+    checks.append({"name": "Liegenschaften ohne Kunde", "ok": len(orphan_lieg) == 0, "count": len(orphan_lieg),
+                    "details": [dict(r) for r in orphan_lieg]})
+
+    # Alle Leistungen haben gültige liegenschaft_id
+    orphan_leist = conn.execute("""
+        SELECT le.id, le.aufgabe FROM leistungen le
+        LEFT JOIN liegenschaften l ON le.liegenschaft_id = l.id WHERE l.id IS NULL
+    """).fetchall()
+    checks.append({"name": "Leistungen ohne Liegenschaft", "ok": len(orphan_leist) == 0, "count": len(orphan_leist),
+                    "details": [dict(r) for r in orphan_leist]})
+
+    # Alle Kontakte haben gültigen kunden_id
+    orphan_kont = conn.execute("""
+        SELECT c.id, c.name FROM kontakte c
+        LEFT JOIN kunden k ON c.kunden_id = k.id WHERE k.id IS NULL
+    """).fetchall()
+    checks.append({"name": "Kontakte ohne Kunde", "ok": len(orphan_kont) == 0, "count": len(orphan_kont),
+                    "details": [dict(r) for r in orphan_kont]})
+
+    # Datensatz-Zählung
+    counts = {
+        "kunden": conn.execute("SELECT COUNT(*) FROM kunden").fetchone()[0],
+        "liegenschaften": conn.execute("SELECT COUNT(*) FROM liegenschaften").fetchone()[0],
+        "leistungen": conn.execute("SELECT COUNT(*) FROM leistungen").fetchone()[0],
+        "kontakte": conn.execute("SELECT COUNT(*) FROM kontakte").fetchone()[0],
+    }
+
+    all_ok = all(c["ok"] for c in checks)
+    return {"ok": all_ok, "checks": checks, "counts": counts}
+
+
+class SortMoveRequest(BaseModel):
+    type: str  # liegenschaft, leistung, kontakt
+    id: int
+    new_parent_id: int
+
+
+@app.post("/api/sort/init")
+def sort_init(request: Request):
+    """Erstellt eine Kopie der DB und gibt den Baum zurück."""
+    verify_dashboard_jwt(request)
+    # SQLite Backup API
+    src = sqlite3.connect(DB_PATH)
+    if os.path.exists(SORT_DB_PATH):
+        os.remove(SORT_DB_PATH)
+    dst = sqlite3.connect(SORT_DB_PATH)
+    src.backup(dst)
+    src.close()
+    dst.close()
+
+    conn = _get_sort_db()
+    tree = _build_tree(conn)
+    check = _check_integrity(conn)
+    conn.close()
+
+    _audit_from_request(request, "sort_init", "DataMasterSort", details="Kopie erstellt")
+    return {"tree": tree, "check": check, "status": "initialized"}
+
+
+@app.get("/api/sort/tree")
+def sort_tree(request: Request):
+    """Liest den Baum aus der Sortierungs-DB."""
+    verify_dashboard_jwt(request)
+    if not os.path.exists(SORT_DB_PATH):
+        raise HTTPException(status_code=404, detail="Sortierungs-DB nicht initialisiert. Bitte zuerst 'Initialisieren' klicken.")
+    conn = _get_sort_db()
+    tree = _build_tree(conn)
+    check = _check_integrity(conn)
+    conn.close()
+    return {"tree": tree, "check": check}
+
+
+@app.put("/api/sort/move")
+def sort_move(body: SortMoveRequest, request: Request):
+    """Verschiebt ein Element in der Sortierungs-DB."""
+    verify_dashboard_jwt(request)
+    if not os.path.exists(SORT_DB_PATH):
+        raise HTTPException(status_code=404, detail="Sortierungs-DB nicht initialisiert.")
+
+    conn = _get_sort_db()
+    try:
+        if body.type == "liegenschaft":
+            # Prüfe ob Ziel-Kunde existiert
+            target = conn.execute("SELECT id, name FROM kunden WHERE id = ?", (body.new_parent_id,)).fetchone()
+            if not target:
+                raise HTTPException(status_code=400, detail=f"Ziel-Kunde {body.new_parent_id} nicht gefunden")
+            old = conn.execute("SELECT kunden_id, belegenheit FROM liegenschaften WHERE id = ?", (body.id,)).fetchone()
+            if not old:
+                raise HTTPException(status_code=404, detail=f"Liegenschaft {body.id} nicht gefunden")
+            conn.execute("UPDATE liegenschaften SET kunden_id = ? WHERE id = ?", (body.new_parent_id, body.id))
+            detail = f"Liegenschaft '{old['belegenheit']}' → Kunde '{target['name']}'"
+
+        elif body.type == "leistung":
+            target = conn.execute("SELECT id, belegenheit FROM liegenschaften WHERE id = ?", (body.new_parent_id,)).fetchone()
+            if not target:
+                raise HTTPException(status_code=400, detail=f"Ziel-Liegenschaft {body.new_parent_id} nicht gefunden")
+            old = conn.execute("SELECT liegenschaft_id, aufgabe FROM leistungen WHERE id = ?", (body.id,)).fetchone()
+            if not old:
+                raise HTTPException(status_code=404, detail=f"Leistung {body.id} nicht gefunden")
+            conn.execute("UPDATE leistungen SET liegenschaft_id = ? WHERE id = ?", (body.new_parent_id, body.id))
+            detail = f"Leistung '{old['aufgabe']}' → Liegenschaft '{target['belegenheit']}'"
+
+        elif body.type == "kontakt":
+            # Kontakt kann zu Kunde oder Liegenschaft verschoben werden
+            # Prüfe ob new_parent_id ein Kunde ist
+            kunde = conn.execute("SELECT id, name FROM kunden WHERE id = ?", (body.new_parent_id,)).fetchone()
+            if kunde:
+                conn.execute("UPDATE kontakte SET kunden_id = ?, liegenschaft_id = NULL WHERE id = ?", (body.new_parent_id, body.id))
+                detail = f"Kontakt → Kunde '{kunde['name']}'"
+            else:
+                # Vielleicht eine Liegenschaft
+                lieg = conn.execute("SELECT id, belegenheit, kunden_id FROM liegenschaften WHERE id = ?", (body.new_parent_id,)).fetchone()
+                if not lieg:
+                    raise HTTPException(status_code=400, detail=f"Ziel {body.new_parent_id} nicht gefunden")
+                conn.execute("UPDATE kontakte SET kunden_id = ?, liegenschaft_id = ? WHERE id = ?",
+                             (lieg["kunden_id"], body.new_parent_id, body.id))
+                detail = f"Kontakt → Liegenschaft '{lieg['belegenheit']}'"
+        else:
+            raise HTTPException(status_code=400, detail=f"Unbekannter Typ: {body.type}")
+
+        conn.commit()
+        check = _check_integrity(conn)
+        conn.close()
+
+        _audit_from_request(request, "sort_move", "DataMasterSort", body.id, detail)
+        return {"ok": True, "detail": detail, "check": check}
+
+    except HTTPException:
+        conn.close()
+        raise
+    except Exception as e:
+        conn.close()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/sort/check")
+def sort_check(request: Request):
+    """Integritäts-Check der Sortierungs-DB."""
+    verify_dashboard_jwt(request)
+    if not os.path.exists(SORT_DB_PATH):
+        raise HTTPException(status_code=404, detail="Sortierungs-DB nicht initialisiert.")
+    conn = _get_sort_db()
+    check = _check_integrity(conn)
+    conn.close()
+    return check
+
+
+@app.get("/api/sort/diff")
+def sort_diff(request: Request):
+    """Zeigt Unterschiede zwischen Original und Kopie."""
+    verify_dashboard_jwt(request)
+    if not os.path.exists(SORT_DB_PATH):
+        raise HTTPException(status_code=404, detail="Sortierungs-DB nicht initialisiert.")
+
+    orig = sqlite3.connect(DB_PATH)
+    orig.row_factory = sqlite3.Row
+    copy = _get_sort_db()
+
+    diffs = []
+
+    # Liegenschaften: kunden_id geändert?
+    for row in copy.execute("SELECT id, kunden_id, belegenheit FROM liegenschaften").fetchall():
+        orig_row = orig.execute("SELECT kunden_id FROM liegenschaften WHERE id = ?", (row["id"],)).fetchone()
+        if orig_row and orig_row["kunden_id"] != row["kunden_id"]:
+            old_kunde = orig.execute("SELECT name FROM kunden WHERE id = ?", (orig_row["kunden_id"],)).fetchone()
+            new_kunde = copy.execute("SELECT name FROM kunden WHERE id = ?", (row["kunden_id"],)).fetchone()
+            diffs.append({
+                "type": "liegenschaft", "id": row["id"], "name": row["belegenheit"],
+                "field": "kunden_id",
+                "old_value": old_kunde["name"] if old_kunde else str(orig_row["kunden_id"]),
+                "new_value": new_kunde["name"] if new_kunde else str(row["kunden_id"]),
+            })
+
+    # Leistungen: liegenschaft_id geändert?
+    for row in copy.execute("SELECT id, liegenschaft_id, aufgabe FROM leistungen").fetchall():
+        orig_row = orig.execute("SELECT liegenschaft_id FROM leistungen WHERE id = ?", (row["id"],)).fetchone()
+        if orig_row and orig_row["liegenschaft_id"] != row["liegenschaft_id"]:
+            old_lieg = orig.execute("SELECT belegenheit FROM liegenschaften WHERE id = ?", (orig_row["liegenschaft_id"],)).fetchone()
+            new_lieg = copy.execute("SELECT belegenheit FROM liegenschaften WHERE id = ?", (row["liegenschaft_id"],)).fetchone()
+            diffs.append({
+                "type": "leistung", "id": row["id"], "name": row["aufgabe"],
+                "field": "liegenschaft_id",
+                "old_value": old_lieg["belegenheit"] if old_lieg else str(orig_row["liegenschaft_id"]),
+                "new_value": new_lieg["belegenheit"] if new_lieg else str(row["liegenschaft_id"]),
+            })
+
+    # Kontakte: kunden_id oder liegenschaft_id geändert?
+    for row in copy.execute("SELECT id, kunden_id, liegenschaft_id, name FROM kontakte").fetchall():
+        orig_row = orig.execute("SELECT kunden_id, liegenschaft_id FROM kontakte WHERE id = ?", (row["id"],)).fetchone()
+        if orig_row and (orig_row["kunden_id"] != row["kunden_id"] or orig_row["liegenschaft_id"] != row["liegenschaft_id"]):
+            diffs.append({
+                "type": "kontakt", "id": row["id"], "name": row["name"],
+                "field": "zuordnung",
+                "old_value": f"Kunde {orig_row['kunden_id']}, Lieg {orig_row['liegenschaft_id']}",
+                "new_value": f"Kunde {row['kunden_id']}, Lieg {row['liegenschaft_id']}",
+            })
+
+    orig.close()
+    copy.close()
+    return {"count": len(diffs), "diffs": diffs}
+
+
+@app.post("/api/sort/apply")
+def sort_apply(request: Request):
+    """Übernimmt die Sortierungs-DB in die Original-DB."""
+    verify_dashboard_jwt(request)
+    if not os.path.exists(SORT_DB_PATH):
+        raise HTTPException(status_code=404, detail="Sortierungs-DB nicht initialisiert.")
+
+    # Erst Diff prüfen
+    copy = _get_sort_db()
+    check = _check_integrity(copy)
+    if not check["ok"]:
+        copy.close()
+        raise HTTPException(status_code=400, detail="Integritätsprüfung fehlgeschlagen. Bitte Fehler beheben.")
+
+    # Backup der Original-DB erstellen
+    from backend.backup import create_backup
+    try:
+        create_backup(DB_PATH, note="Vor Sortierungs-Übernahme")
+    except Exception:
+        pass  # Backup-Fehler sollte nicht blockieren
+
+    # Alle Änderungen übernehmen (Zuordnungen + Feld-Inhalte)
+    orig = sqlite3.connect(DB_PATH)
+    orig.row_factory = sqlite3.Row
+
+    changes = 0
+
+    # Hilfsfunktion: Vergleiche alle Felder einer Tabelle
+    def sync_table(table):
+        nonlocal changes
+        copy_rows = copy.execute(f"SELECT * FROM {table}").fetchall()
+        for crow in copy_rows:
+            orow = orig.execute(f"SELECT * FROM {table} WHERE id = ?", (crow["id"],)).fetchone()
+            if not orow:
+                continue
+            updates = {}
+            for key in crow.keys():
+                if key == "id":
+                    continue
+                if str(crow[key] or '') != str(orow[key] or ''):
+                    updates[key] = crow[key]
+            if updates:
+                set_clause = ", ".join(f"{col} = ?" for col in updates.keys())
+                orig.execute(f"UPDATE {table} SET {set_clause} WHERE id = ?", list(updates.values()) + [crow["id"]])
+                changes += 1
+
+    sync_table("kunden")
+    sync_table("liegenschaften")
+    sync_table("leistungen")
+    sync_table("kontakte")
+
+    orig.commit()
+    orig.close()
+    copy.close()
+
+    _audit_from_request(request, "sort_apply", "DataMasterSort", details=f"{changes} Änderungen übernommen")
+    return {"ok": True, "changes": changes, "message": f"{changes} Zuordnungen in die Original-DB übernommen."}
+
+
+class SortEditRequest(BaseModel):
+    type: str  # kunde, liegenschaft, leistung, kontakt
+    id: int
+    fields: dict
+
+
+@app.put("/api/sort/edit")
+def sort_edit(body: SortEditRequest, request: Request):
+    """Bearbeitet ein Element in der Sortierungs-DB."""
+    verify_dashboard_jwt(request)
+    if not os.path.exists(SORT_DB_PATH):
+        raise HTTPException(status_code=404, detail="Sortierungs-DB nicht initialisiert.")
+
+    table_map = {"kunde": "kunden", "liegenschaft": "liegenschaften", "leistung": "leistungen", "kontakt": "kontakte"}
+    table = table_map.get(body.type)
+    if not table:
+        raise HTTPException(status_code=400, detail=f"Unbekannter Typ: {body.type}")
+
+    conn = _get_sort_db()
+    try:
+        # Gültige Spalten prüfen
+        valid_cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        updates = {k: v for k, v in body.fields.items() if k in valid_cols and k != "id"}
+        if not updates:
+            raise HTTPException(status_code=400, detail="Keine gültigen Felder")
+
+        set_clause = ", ".join(f"{col} = ?" for col in updates.keys())
+        values = list(updates.values()) + [body.id]
+        conn.execute(f"UPDATE {table} SET {set_clause} WHERE id = ?", values)
+        conn.commit()
+
+        # Aktualisierte Zeile zurücklesen
+        row = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (body.id,)).fetchone()
+        conn.close()
+
+        _audit_from_request(request, "sort_edit", table, body.id, f"Felder: {', '.join(updates.keys())}")
+        return {"ok": True, "updated": body.id, "row": dict(row) if row else None}
+    except HTTPException:
+        conn.close()
+        raise
+    except Exception as e:
+        conn.close()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+class SortCreateRequest(BaseModel):
+    type: str  # kunde, liegenschaft, leistung, kontakt
+    parent_id: int = 0
+    fields: dict = {}
+
+
+@app.post("/api/sort/create")
+def sort_create(body: SortCreateRequest, request: Request):
+    """Erstellt ein neues Element in der Sortierungs-DB."""
+    verify_dashboard_jwt(request)
+    if not os.path.exists(SORT_DB_PATH):
+        raise HTTPException(status_code=404, detail="Sortierungs-DB nicht initialisiert.")
+
+    conn = _get_sort_db()
+    try:
+        if body.type == "kunde":
+            name = body.fields.get("name", "Neuer Kunde")
+            conn.execute("INSERT INTO kunden (name) VALUES (?)", (name,))
+        elif body.type == "liegenschaft":
+            if not body.parent_id:
+                raise HTTPException(status_code=400, detail="parent_id (kunden_id) erforderlich")
+            bel = body.fields.get("belegenheit", "Neue Liegenschaft")
+            conn.execute("INSERT INTO liegenschaften (kunden_id, belegenheit) VALUES (?, ?)", (body.parent_id, bel))
+        elif body.type == "leistung":
+            if not body.parent_id:
+                raise HTTPException(status_code=400, detail="parent_id (liegenschaft_id) erforderlich")
+            aufgabe = body.fields.get("aufgabe", "Neue Aufgabe")
+            kategorie = body.fields.get("kategorie", "")
+            conn.execute("INSERT INTO leistungen (liegenschaft_id, aufgabe, kategorie) VALUES (?, ?, ?)", (body.parent_id, aufgabe, kategorie))
+        elif body.type == "kontakt":
+            if not body.parent_id:
+                raise HTTPException(status_code=400, detail="parent_id (kunden_id) erforderlich")
+            name = body.fields.get("name", "Neuer Kontakt")
+            conn.execute("INSERT INTO kontakte (kunden_id, name) VALUES (?, ?)", (body.parent_id, name))
+        else:
+            raise HTTPException(status_code=400, detail=f"Unbekannter Typ: {body.type}")
+
+        conn.commit()
+        new_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        check = _check_integrity(conn)
+        conn.close()
+
+        _audit_from_request(request, "sort_create", body.type, new_id)
+        return {"ok": True, "id": new_id, "check": check}
+    except HTTPException:
+        conn.close()
+        raise
+    except Exception as e:
+        conn.close()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+class SortBulkEditRequest(BaseModel):
+    kategorie: str
+    aufgabe: str
+    kunden_id: int
+    fields: dict  # z.B. {"aufgabe": "Neuer Name", "soll_frequenz": "2x jährlich"}
+
+
+@app.put("/api/sort/bulk-edit")
+def sort_bulk_edit(body: SortBulkEditRequest, request: Request):
+    """Ändert alle Leistungen mit gleicher Aufgabe+Kategorie eines Kunden gleichzeitig (Master-Edit)."""
+    verify_dashboard_jwt(request)
+    if not os.path.exists(SORT_DB_PATH):
+        raise HTTPException(status_code=404, detail="Sortierungs-DB nicht initialisiert.")
+
+    conn = _get_sort_db()
+    try:
+        # Alle Leistungen dieses Kunden mit dieser Aufgabe+Kategorie finden
+        rows = conn.execute("""
+            SELECT le.id FROM leistungen le
+            JOIN liegenschaften l ON le.liegenschaft_id = l.id
+            WHERE l.kunden_id = ? AND le.aufgabe = ? AND le.kategorie = ?
+        """, (body.kunden_id, body.aufgabe, body.kategorie)).fetchall()
+
+        if not rows:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Keine passenden Leistungen gefunden")
+
+        ids = [r["id"] for r in rows]
+
+        # Gültige Spalten prüfen
+        valid_cols = {r[1] for r in conn.execute("PRAGMA table_info(leistungen)").fetchall()}
+        updates = {k: v for k, v in body.fields.items() if k in valid_cols and k not in ("id", "liegenschaft_id")}
+        if not updates:
+            conn.close()
+            raise HTTPException(status_code=400, detail="Keine gültigen Felder")
+
+        set_clause = ", ".join(f"{col} = ?" for col in updates.keys())
+        for lid in ids:
+            conn.execute(f"UPDATE leistungen SET {set_clause} WHERE id = ?", list(updates.values()) + [lid])
+
+        conn.commit()
+        check = _check_integrity(conn)
+        conn.close()
+
+        detail = f"Master-Edit: '{body.aufgabe}' ({body.kategorie}) — {len(ids)} Einträge geändert, Felder: {', '.join(updates.keys())}"
+        _audit_from_request(request, "sort_bulk_edit", "leistungen", None, detail)
+        return {"ok": True, "count": len(ids), "detail": detail, "check": check}
+    except HTTPException:
+        conn.close()
+        raise
+    except Exception as e:
+        conn.close()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/api/sort/delete")
+def sort_delete(request: Request, type: str = "", id: int = 0):
+    """Löscht ein Element in der Sortierungs-DB."""
+    verify_dashboard_jwt(request)
+    if not os.path.exists(SORT_DB_PATH):
+        raise HTTPException(status_code=404, detail="Sortierungs-DB nicht initialisiert.")
+
+    table_map = {"kunde": "kunden", "liegenschaft": "liegenschaften", "leistung": "leistungen", "kontakt": "kontakte"}
+    table = table_map.get(type)
+    if not table:
+        raise HTTPException(status_code=400, detail=f"Unbekannter Typ: {type}")
+
+    conn = _get_sort_db()
+    try:
+        row = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (id,)).fetchone()
+        if not row:
+            conn.close()
+            raise HTTPException(status_code=404, detail=f"{type} #{id} nicht gefunden")
+
+        name = dict(row).get("name") or dict(row).get("belegenheit") or dict(row).get("aufgabe") or str(id)
+
+        # Abhängige Datensätze prüfen
+        warning = ""
+        if type == "kunde":
+            lieg_count = conn.execute("SELECT COUNT(*) FROM liegenschaften WHERE kunden_id = ?", (id,)).fetchone()[0]
+            if lieg_count > 0:
+                conn.close()
+                raise HTTPException(status_code=400, detail=f"Kunde hat noch {lieg_count} Liegenschaften. Bitte zuerst verschieben oder löschen.")
+        elif type == "liegenschaft":
+            leist_count = conn.execute("SELECT COUNT(*) FROM leistungen WHERE liegenschaft_id = ?", (id,)).fetchone()[0]
+            if leist_count > 0:
+                # Leistungen mit-löschen
+                conn.execute("DELETE FROM leistungen WHERE liegenschaft_id = ?", (id,))
+                warning = f" ({leist_count} Leistungen mit-gelöscht)"
+            # Kontakte der Liegenschaft auf Kunden-Ebene verschieben
+            conn.execute("UPDATE kontakte SET liegenschaft_id = NULL WHERE liegenschaft_id = ?", (id,))
+
+        conn.execute(f"DELETE FROM {table} WHERE id = ?", (id,))
+        conn.commit()
+
+        check = _check_integrity(conn)
+        conn.close()
+
+        _audit_from_request(request, "sort_delete", table, id, f"Gelöscht: {name}")
+        return {"ok": True, "deleted": id, "name": name, "warning": warning, "check": check}
+    except HTTPException:
+        conn.close()
+        raise
+    except Exception as e:
+        conn.close()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/sort/history")
+def sort_history(request: Request):
+    """Änderungshistorie der Sortierungs-DB (aus Audit-Log)."""
+    verify_dashboard_jwt(request)
+    with get_db() as conn:
+        rows = conn.execute("""
+            SELECT * FROM audit_log WHERE target = 'DataMasterSort' OR target IN ('kunden','liegenschaften','leistungen','kontakte')
+            AND action LIKE 'sort_%'
+            ORDER BY id DESC LIMIT 100
+        """).fetchall()
+    return {"entries": [dict(r) for r in rows]}
+
+
+@app.post("/api/sort/reset")
+def sort_reset(request: Request):
+    """Verwirft die Sortierungs-DB und erstellt eine neue Kopie."""
+    verify_dashboard_jwt(request)
+    if os.path.exists(SORT_DB_PATH):
+        os.remove(SORT_DB_PATH)
+    return sort_init(request)
 
 
 # ─── MAP ANNOTATIONS ENDPOINTS ────────────────────────────────────────────────
