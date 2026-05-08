@@ -384,8 +384,30 @@ app.add_middleware(
     allow_origins=CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization", "X-API-Key"],
+    allow_headers=["Content-Type", "Authorization", "X-API-Key", "X-Mobile-Token"],
 )
+
+
+# ─── CSRF-Schutz: Origin-Validierung für state-ändernde Requests ────────────
+class CsrfMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        if request.method in ("POST", "PUT", "DELETE"):
+            origin = request.headers.get("Origin", "")
+            referer = request.headers.get("Referer", "")
+            # Origin oder Referer muss von einer erlaubten Domain kommen
+            if origin:
+                if not any(origin == allowed for allowed in CORS_ORIGINS):
+                    logger.warning(f"CSRF-Block: Origin '{origin}' nicht erlaubt")
+                    return JSONResponse(status_code=403, content={"detail": "Origin nicht erlaubt"})
+            elif referer:
+                if not any(referer.startswith(allowed) for allowed in CORS_ORIGINS):
+                    logger.warning(f"CSRF-Block: Referer '{referer}' nicht erlaubt")
+                    return JSONResponse(status_code=403, content={"detail": "Referer nicht erlaubt"})
+            # Kein Origin/Referer: Erlauben (Server-zu-Server, curl, mobile Apps)
+        return await call_next(request)
+
+
+app.add_middleware(CsrfMiddleware)
 
 # ─── Database Configuration (WAL mode for multi-user) ─────────────────────────
 DB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "Master.db")
