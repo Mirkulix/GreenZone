@@ -594,6 +594,21 @@ def verify_mobile_token(request: Request) -> dict:
     return {"source": "mobile", "mitarbeiter_name": row["mitarbeiter_name"], "mitarbeiter_id": row["mitarbeiter_id"]}
 
 
+# ─── Passwort-Validierung ────────────────────────────────────────────────────
+def _validate_password_strength(password: str):
+    """Prüft Passwort auf Mindestanforderungen: 12+ Zeichen, Groß-/Kleinbuchstaben, Zahl, Sonderzeichen."""
+    if len(password) < 12:
+        raise HTTPException(status_code=400, detail="Passwort muss mindestens 12 Zeichen haben.")
+    if not any(c.isupper() for c in password):
+        raise HTTPException(status_code=400, detail="Passwort muss mindestens einen Großbuchstaben enthalten.")
+    if not any(c.islower() for c in password):
+        raise HTTPException(status_code=400, detail="Passwort muss mindestens einen Kleinbuchstaben enthalten.")
+    if not any(c.isdigit() for c in password):
+        raise HTTPException(status_code=400, detail="Passwort muss mindestens eine Zahl enthalten.")
+    if not any(not c.isalnum() for c in password):
+        raise HTTPException(status_code=400, detail="Passwort muss mindestens ein Sonderzeichen enthalten.")
+
+
 # ─── JWT Helper ──────────────────────────────────────────────────────────────
 def verify_dashboard_jwt(request: Request) -> dict:
     auth = request.headers.get("Authorization", "")
@@ -789,10 +804,7 @@ def create_dashboard_user(body: CreateUserRequest, request: Request):
 
     if len(body.username) < 3:
         raise HTTPException(status_code=400, detail="Benutzername muss mindestens 3 Zeichen haben.")
-    if len(body.password) < 8:
-        raise HTTPException(status_code=400, detail="Passwort muss mindestens 8 Zeichen haben.")
-    if body.password.isdigit() or body.password.isalpha():
-        raise HTTPException(status_code=400, detail="Passwort muss Buchstaben und Zahlen oder Sonderzeichen enthalten.")
+    _validate_password_strength(body.password)
 
     pw_hash = _hash_password(body.password)
     try:
@@ -827,8 +839,7 @@ def update_dashboard_user(user_id: int, body: UpdateUserRequest, request: Reques
         if body.display_name:
             conn.execute("UPDATE dashboard_users SET display_name = ? WHERE id = ?", (body.display_name, user_id))
         if body.password:
-            if len(body.password) < 8:
-                raise HTTPException(status_code=400, detail="Passwort muss mindestens 8 Zeichen haben.")
+            _validate_password_strength(body.password)
             pw_hash = _hash_password(body.password)
             conn.execute("UPDATE dashboard_users SET password_hash = ? WHERE id = ?", (pw_hash, user_id))
         conn.execute("UPDATE dashboard_users SET is_active = ? WHERE id = ?", (1 if body.is_active else 0, user_id))
