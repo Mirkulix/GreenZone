@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 
-import { API_BASE } from '../config'
+import { API_BASE, apiFetch } from '../config'
 
 const ARBEITEN = [
   'Gehölzschnitt',
@@ -33,7 +33,7 @@ export default function MailNotify({ customerId, propertyId, customerName, prope
 
   // SMTP-Status und Config laden
   useEffect(() => {
-    fetch(`${API_BASE}/mail/config`)
+    apiFetch(`${API_BASE}/mail/config`)
       .then(r => {
         if (!r.ok) throw new Error('not ok')
         return r.json()
@@ -59,7 +59,7 @@ export default function MailNotify({ customerId, propertyId, customerName, prope
     const url = propertyId
       ? `${API_BASE}/contacts/${customerId}?liegenschaft_id=${propertyId}`
       : `${API_BASE}/contacts/${customerId}`
-    fetch(url)
+    apiFetch(url)
       .then(r => r.json())
       .then(data => {
         setContacts(data)
@@ -70,7 +70,7 @@ export default function MailNotify({ customerId, propertyId, customerName, prope
 
   // Vorlagen laden
   useEffect(() => {
-    fetch(`${API_BASE}/mail/vorlagen`)
+    apiFetch(`${API_BASE}/mail/vorlagen`)
       .then(r => r.json())
       .then(data => {
         setVorlagen(data)
@@ -83,7 +83,7 @@ export default function MailNotify({ customerId, propertyId, customerName, prope
   // Fotos der Liegenschaft laden
   useEffect(() => {
     if (!propertyId) return
-    fetch(`${API_BASE}/photos/${propertyId}`)
+    apiFetch(`${API_BASE}/photos/${propertyId}`)
       .then(r => r.json())
       .then(data => setPropertyPhotos(data))
       .catch(() => setPropertyPhotos([]))
@@ -111,7 +111,7 @@ export default function MailNotify({ customerId, propertyId, customerName, prope
     const fotoIds = attachPhotos ? propertyPhotos.map(p => p.id) : []
 
     try {
-      const res = await fetch(`${API_BASE}/send_mail`, {
+      const res = await apiFetch(`${API_BASE}/send_mail`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

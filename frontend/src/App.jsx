@@ -171,7 +171,7 @@ function App() {
         setGeneralNote('')
         setPhotos([])
         if (property) {
-          fetch(`${API_BASE}/tasks/${property}`)
+          apiFetch(`${API_BASE}/tasks/${property}`)
             .then(r => { if (!r.ok) throw new Error(r.statusText); return r.json() })
             .then(data => setTasks(data))
         }

@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 
-import { API_BASE } from '../config'
+import { API_BASE, apiFetch } from '../config'
 
 export default function HistoryPage({ property, propertyName }) {
   const [view, setView] = useState(property ? 'property' : 'all') // 'all' or 'property'
@@ -13,7 +13,7 @@ export default function HistoryPage({ property, propertyName }) {
   useEffect(() => {
     if (property) {
       setLoading(true)
-      fetch(`${API_BASE}/history/${property}`)
+      apiFetch(`${API_BASE}/history/${property}`)
         .then(res => { if (!res.ok) throw new Error(res.statusText); return res.json() })
         .then(data => { setHistory(data); setLoading(false) })
         .catch(() => setLoading(false))
@@ -22,12 +22,12 @@ export default function HistoryPage({ property, propertyName }) {
 
   // Fetch all history + stats
   useEffect(() => {
-    fetch(`${API_BASE}/history_all`)
+    apiFetch(`${API_BASE}/history_all`)
       .then(res => { if (!res.ok) throw new Error(res.statusText); return res.json() })
       .then(data => setAllHistory(data))
       .catch(() => {})
 
-    fetch(`${API_BASE}/stats`)
+    apiFetch(`${API_BASE}/stats`)
       .then(res => { if (!res.ok) throw new Error(res.statusText); return res.json() })
       .then(data => setStats(data))
       .catch(() => {})

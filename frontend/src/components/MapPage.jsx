@@ -9,7 +9,7 @@ L.Icon.Default.mergeOptions({
   shadowUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png',
 })
 
-import { API_BASE } from '../config'
+import { API_BASE, apiFetch } from '../config'
 
 const greenIcon = new L.Icon({
   iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-green.png',
@@ -84,7 +84,7 @@ export default function MapPage({ property, properties }) {
 
   // Fetch all properties
   useEffect(() => {
-    fetch(`${API_BASE}/map_properties`)
+    apiFetch(`${API_BASE}/map_properties`)
       .then(res => res.json())
       .then(data => { setAllProperties(data); setLoading(false) })
       .catch(() => setLoading(false))
@@ -94,13 +94,13 @@ export default function MapPage({ property, properties }) {
   useEffect(() => {
     if (property) {
       // Annotationen für ausgewählte Liegenschaft
-      fetch(`${API_BASE}/map_annotations/${property}`)
+      apiFetch(`${API_BASE}/map_annotations/${property}`)
         .then(res => res.json())
         .then(data => setAnnotations(data))
         .catch(() => setAnnotations([]))
     } else {
       // Alle Annotationen
-      fetch(`${API_BASE}/map_annotations_bulk`)
+      apiFetch(`${API_BASE}/map_annotations_bulk`)
         .then(res => res.json())
         .then(data => setAnnotations(data))
         .catch(() => setAnnotations([]))

@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { API_BASE } from '../config'
+import { API_BASE, apiFetch } from '../config'
 
 export default function MailAdmin() {
   const [activeSection, setActiveSection] = useState('config') // config | vorlagen
@@ -12,7 +12,7 @@ export default function MailAdmin() {
 
   // Config laden
   useEffect(() => {
-    fetch(`${API_BASE}/mail/config`)
+    apiFetch(`${API_BASE}/mail/config`)
       .then(r => r.json())
       .then(data => setConfig(data))
       .catch(() => setMessage({ type: 'error', text: 'Config konnte nicht geladen werden.' }))
@@ -24,7 +24,7 @@ export default function MailAdmin() {
   }, [])
 
   const loadVorlagen = () => {
-    fetch(`${API_BASE}/mail/vorlagen`)
+    apiFetch(`${API_BASE}/mail/vorlagen`)
       .then(r => r.json())
       .then(data => setVorlagen(data))
       .catch(() => {})
@@ -39,7 +39,7 @@ export default function MailAdmin() {
   const saveConfig = async () => {
     setSaving(true)
     try {
-      const res = await fetch(`${API_BASE}/mail/config`, {
+      const res = await apiFetch(`${API_BASE}/mail/config`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(config)
@@ -56,7 +56,7 @@ export default function MailAdmin() {
   const testConnection = async () => {
     setTesting(true)
     try {
-      const res = await fetch(`${API_BASE}/mail/test`, { method: 'POST' })
+      const res = await apiFetch(`${API_BASE}/mail/test`, { method: 'POST' })
       const data = await res.json()
       showMsg(data.status === 'success' ? 'success' : 'error', data.message)
     } catch {
@@ -77,7 +77,7 @@ export default function MailAdmin() {
       const url = isNew
         ? `${API_BASE}/mail/vorlagen`
         : `${API_BASE}/mail/vorlagen/${editVorlage.id}`
-      const res = await fetch(url, {
+      const res = await apiFetch(url, {
         method: isNew ? 'POST' : 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(editVorlage)
@@ -96,7 +96,7 @@ export default function MailAdmin() {
   const deleteVorlage = async (id, name) => {
     if (!confirm(`Vorlage "${name}" wirklich loeschen?`)) return
     try {
-      const res = await fetch(`${API_BASE}/mail/vorlagen/${id}`, { method: 'DELETE' })
+      const res = await apiFetch(`${API_BASE}/mail/vorlagen/${id}`, { method: 'DELETE' })
       const data = await res.json()
       showMsg('success', data.message)
       loadVorlagen()

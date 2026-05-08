@@ -1,5 +1,5 @@
 import { useState, useRef } from 'react'
-import { API_BASE, SERVER_BASE } from '../config'
+import { API_BASE, SERVER_BASE, apiFetch } from '../config'
 
 export default function PhotoCapture({ propertyId, workerName, photos, setPhotos }) {
   const [uploading, setUploading] = useState(false)
@@ -19,7 +19,7 @@ export default function PhotoCapture({ propertyId, workerName, photos, setPhotos
       formData.append('liegenschaft_id', propertyId)
       formData.append('mitarbeiter', workerName || '')
 
-      const res = await fetch(`${API_BASE}/upload_photos_batch`, {
+      const res = await apiFetch(`${API_BASE}/upload_photos_batch`, {
         method: 'POST',
         body: formData
       })
