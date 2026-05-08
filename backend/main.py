@@ -213,43 +213,57 @@ def _record_login_attempt(client_ip: str):
             _login_attempts[client_ip] = []
         _login_attempts[client_ip].append(time.time())
 
-# ─── Account-Lockout ──────────────────────────────────────────────────────────
-_account_lock = threading.Lock()
-_failed_logins = {}  # username -> {"count": int, "locked_until": float}
+# ─── Account-Lockout (DB-basiert) ─────────────────────────────────────────────
 ACCOUNT_LOCKOUT_THRESHOLD = 5    # Nach 5 Fehlversuchen sperren
 ACCOUNT_LOCKOUT_DURATION = 900   # 15 Minuten Sperre
 
 
 def _check_account_lockout(username: str) -> bool:
-    """Prüft ob ein Account gesperrt ist. Gibt True zurück wenn gesperrt."""
-    now = time.time()
-    with _account_lock:
-        info = _failed_logins.get(username)
-        if not info:
+    """Prüft ob ein Account gesperrt ist (DB-basiert, überlebt Neustarts)."""
+    try:
+        with get_db() as conn:
+            row = conn.execute("SELECT fail_count, locked_until FROM account_lockout WHERE username = ?", (username,)).fetchone()
+            if not row:
+                return False
+            locked_until = row["locked_until"]
+            if locked_until:
+                locked_ts = datetime.fromisoformat(locked_until).timestamp()
+                if time.time() < locked_ts:
+                    return True
+                # Lockout abgelaufen — zurücksetzen
+                conn.execute("UPDATE account_lockout SET fail_count = 0, locked_until = '' WHERE username = ?", (username,))
             return False
-        if info.get("locked_until", 0) > now:
-            return True
-        # Lockout abgelaufen
-        if info.get("locked_until", 0) <= now and info.get("locked_until", 0) > 0:
-            _failed_logins[username] = {"count": 0, "locked_until": 0}
+    except Exception:
         return False
 
 
 def _record_failed_login(username: str):
-    """Zeichnet einen fehlgeschlagenen Login auf und sperrt ggf. den Account."""
-    with _account_lock:
-        if username not in _failed_logins:
-            _failed_logins[username] = {"count": 0, "locked_until": 0}
-        _failed_logins[username]["count"] += 1
-        if _failed_logins[username]["count"] >= ACCOUNT_LOCKOUT_THRESHOLD:
-            _failed_logins[username]["locked_until"] = time.time() + ACCOUNT_LOCKOUT_DURATION
-            logger.warning(f"Account '{username}' für {ACCOUNT_LOCKOUT_DURATION}s gesperrt nach {ACCOUNT_LOCKOUT_THRESHOLD} Fehlversuchen")
+    """Zeichnet einen fehlgeschlagenen Login auf und sperrt ggf. den Account (DB-basiert)."""
+    try:
+        with get_db() as conn:
+            row = conn.execute("SELECT fail_count FROM account_lockout WHERE username = ?", (username,)).fetchone()
+            if row:
+                new_count = row["fail_count"] + 1
+                if new_count >= ACCOUNT_LOCKOUT_THRESHOLD:
+                    locked_until = datetime.fromtimestamp(time.time() + ACCOUNT_LOCKOUT_DURATION).isoformat()
+                    conn.execute("UPDATE account_lockout SET fail_count = ?, locked_until = ? WHERE username = ?",
+                                 (new_count, locked_until, username))
+                    logger.warning(f"Account '{username}' für {ACCOUNT_LOCKOUT_DURATION}s gesperrt nach {ACCOUNT_LOCKOUT_THRESHOLD} Fehlversuchen")
+                else:
+                    conn.execute("UPDATE account_lockout SET fail_count = ? WHERE username = ?", (new_count, username))
+            else:
+                conn.execute("INSERT INTO account_lockout (username, fail_count, locked_until) VALUES (?, 1, '')", (username,))
+    except Exception as e:
+        logger.error(f"Account-Lockout DB-Fehler: {e}")
 
 
 def _reset_failed_logins(username: str):
-    """Setzt den Fehlversuch-Zähler nach erfolgreichem Login zurück."""
-    with _account_lock:
-        _failed_logins.pop(username, None)
+    """Setzt den Fehlversuch-Zähler nach erfolgreichem Login zurück (DB-basiert)."""
+    try:
+        with get_db() as conn:
+            conn.execute("DELETE FROM account_lockout WHERE username = ?", (username,))
+    except Exception:
+        pass
 
 
 # ─── API-Key Middleware ──────────────────────────────────────────────────────
@@ -555,6 +569,14 @@ with get_db() as _conn:
         )
     """)
     _conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(timestamp)")
+
+    _conn.execute("""
+        CREATE TABLE IF NOT EXISTS account_lockout (
+            username TEXT PRIMARY KEY,
+            fail_count INTEGER DEFAULT 0,
+            locked_until TEXT DEFAULT ''
+        )
+    """)
 
 
 def _audit_log(user: str, action: str, target: str, target_id=None, details="", ip=""):
