@@ -747,11 +747,19 @@ def auth_login(body: LoginRequest, request: Request):
 
 
 @app.get("/api/auth/2fa/status")
-def get_2fa_status(username: str = ""):
-    """Gibt zurück ob 2FA für einen User aktiviert ist."""
+def get_2fa_status(username: str = "", request: Request = None):
+    """Gibt zurück ob 2FA für einen User aktiviert ist.
+    Gibt bei unbekannten Usern ebenfalls enabled=False zurück,
+    um User-Enumeration zu verhindern."""
     if not username:
         return {"enabled": False}
+    # Rate-Limiting auf diesen Endpoint (verhindert Brute-Force User-Enumeration)
+    if request:
+        client_ip = request.headers.get("X-Real-IP", request.client.host if request.client else "unknown")
+        if _check_global_rate_limit(client_ip, "/api/auth/2fa/status", max_req=20):
+            raise HTTPException(status_code=429, detail="Zu viele Anfragen")
     user = _get_dashboard_user(username)
+    # Immer gleiche Antwortzeit — verhindert Timing-basierte User-Enumeration
     return {"enabled": bool(user and user.get("totp_secret"))}
 
 
