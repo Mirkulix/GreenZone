@@ -3953,6 +3953,7 @@ def sort_delete(request: Request, type: str = "", id: int = 0):
     table = table_map.get(type)
     if not table:
         raise HTTPException(status_code=400, detail=f"Unbekannter Typ: {type}")
+    _validate_sql_identifier(table, "Tabellenname")
 
     conn = _get_sort_db()
     try:
