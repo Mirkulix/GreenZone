@@ -20,6 +20,7 @@ import json
 import hashlib
 from datetime import datetime, timedelta
 from pathlib import Path
+from cryptography.fernet import Fernet
 
 # Konfiguration
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -31,6 +32,17 @@ BACKUP_LOG = os.path.join(BACKUP_DIR, "backup_log.json")
 # Defaults
 MAX_BACKUPS = 30          # Maximale Anzahl Backups behalten
 INCLUDE_PHOTOS = True     # Fotos mit sichern
+
+# Verschlüsselungskey aus .env laden
+_env_path = os.path.join(PROJECT_ROOT, ".env")
+_ENCRYPT_KEY = None
+if os.path.exists(_env_path):
+    with open(_env_path, 'r') as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith("ENCRYPT_KEY="):
+                _ENCRYPT_KEY = line.split("=", 1)[1].strip()
+                break
 
 
 def ensure_backup_dir():
@@ -145,6 +157,20 @@ def create_backup(include_photos=True, note=""):
             }
             zf.writestr("backup_meta.json", json.dumps(meta, indent=2, ensure_ascii=False))
 
+        # Backup verschlüsseln wenn ENCRYPT_KEY vorhanden
+        encrypted = False
+        if _ENCRYPT_KEY:
+            fernet = Fernet(_ENCRYPT_KEY.encode())
+            with open(zip_path, 'rb') as f:
+                zip_data = f.read()
+            encrypted_data = fernet.encrypt(zip_data)
+            enc_path = zip_path + ".enc"
+            with open(enc_path, 'wb') as f:
+                f.write(encrypted_data)
+            os.remove(zip_path)
+            os.rename(enc_path, zip_path)
+            encrypted = True
+
         # Checksumme
         checksum = file_checksum(zip_path)
         zip_size = os.path.getsize(zip_path)
@@ -160,7 +186,8 @@ def create_backup(include_photos=True, note=""):
             "foto_count": foto_count,
             "note": note,
             "db_stats": stats,
-            "integrity": "ok"
+            "integrity": "ok",
+            "encrypted": encrypted
         }
         _append_log(log_entry)
 
@@ -195,8 +222,23 @@ def restore_backup(backup_filename):
     os.makedirs(temp_dir, exist_ok=True)
 
     try:
+        # Entschlüsseln wenn nötig
+        actual_zip = zip_path
+        if _ENCRYPT_KEY:
+            try:
+                fernet = Fernet(_ENCRYPT_KEY.encode())
+                with open(zip_path, 'rb') as f:
+                    data = f.read()
+                decrypted = fernet.decrypt(data)
+                actual_zip = os.path.join(temp_dir, "decrypted.zip")
+                with open(actual_zip, 'wb') as f:
+                    f.write(decrypted)
+            except Exception:
+                # Nicht verschlüsselt oder anderer Key — versuche direkt als ZIP
+                actual_zip = zip_path
+
         # ZIP entpacken
-        with zipfile.ZipFile(zip_path, 'r') as zf:
+        with zipfile.ZipFile(actual_zip, 'r') as zf:
             zf.extractall(temp_dir)
 
         # Integritaet pruefen
