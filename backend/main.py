@@ -1179,7 +1179,8 @@ def log_work(log: WorkLog, request: Request):
         conn.commit()
     except Exception as e:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Interner Fehler: {e}")
+        raise HTTPException(status_code=500, detail="Interner Serverfehler")
     finally:
         conn.close()
     return {"status": "success", "message": f"{len(log.task_ids)} Arbeiten protokolliert."}
@@ -2250,7 +2251,8 @@ def microsoft_oauth_direct_login(request: Request, email: str = "", password: st
         }
     else:
         error_desc = result.get("error_description", "Unbekannter Fehler")
-        raise HTTPException(status_code=401, detail=f"Anmeldung fehlgeschlagen: {error_desc}")
+        logger.error(f"OAuth-Anmeldung fehlgeschlagen: {error_desc}")
+        raise HTTPException(status_code=401, detail="OAuth-Anmeldung fehlgeschlagen")
 
 
 @app.post("/api/mail/oauth/disconnect")
@@ -3036,7 +3038,8 @@ def send_mail(req: MailRequest):
                 error_detail = error_body
             _save_mail_historie(now, sender, req, subject, body, cc_list, bcc_list,
                                vorlage_name, anhang_namen, f"fehler (Graph): {error_detail[:200]}")
-            raise HTTPException(status_code=500, detail=f"Graph API Fehler: {error_detail}")
+            logger.error(f"Graph API Fehler: {error_detail}")
+            raise HTTPException(status_code=500, detail="Fehler beim Senden über Graph API")
         except Exception as e:
             _save_mail_historie(now, sender, req, subject, body, cc_list, bcc_list,
                                vorlage_name, anhang_namen, f"fehler (Graph): {str(e)}")
@@ -3633,7 +3636,8 @@ def sort_move(body: SortMoveRequest, request: Request):
         raise
     except Exception as e:
         conn.close()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Interner Fehler: {e}")
+        raise HTTPException(status_code=500, detail="Interner Serverfehler")
 
 
 @app.get("/api/sort/check")
@@ -3816,7 +3820,8 @@ def sort_edit(body: SortEditRequest, request: Request):
         raise
     except Exception as e:
         conn.close()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Interner Fehler: {e}")
+        raise HTTPException(status_code=500, detail="Interner Serverfehler")
 
 
 class SortCreateRequest(BaseModel):
@@ -3868,7 +3873,8 @@ def sort_create(body: SortCreateRequest, request: Request):
         raise
     except Exception as e:
         conn.close()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Interner Fehler: {e}")
+        raise HTTPException(status_code=500, detail="Interner Serverfehler")
 
 
 class SortBulkEditRequest(BaseModel):
@@ -3924,7 +3930,8 @@ def sort_bulk_edit(body: SortBulkEditRequest, request: Request):
         raise
     except Exception as e:
         conn.close()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Interner Fehler: {e}")
+        raise HTTPException(status_code=500, detail="Interner Serverfehler")
 
 
 @app.delete("/api/sort/delete")
@@ -3977,7 +3984,8 @@ def sort_delete(request: Request, type: str = "", id: int = 0):
         raise
     except Exception as e:
         conn.close()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Interner Fehler: {e}")
+        raise HTTPException(status_code=500, detail="Interner Serverfehler")
 
 
 @app.get("/api/sort/history")
