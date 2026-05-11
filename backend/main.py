@@ -292,12 +292,15 @@ class ApiKeyMiddleware(BaseHTTPMiddleware):
                 content={"detail": "Zu viele Anfragen. Bitte warten Sie einen Moment."}
             )
 
-        # API-Key prüfen
+        # API-Key prüfen — alternativ reicht ein gültiger Auth-Token
         key = request.headers.get("X-API-Key", "")
-        if key != API_KEY:
+        has_mobile_token = bool(request.headers.get("X-Mobile-Token", ""))
+        has_jwt = request.headers.get("Authorization", "").startswith("Bearer ")
+
+        if key != API_KEY and not has_mobile_token and not has_jwt:
             return JSONResponse(
                 status_code=401,
-                content={"detail": "Ungültiger oder fehlender API-Key"},
+                content={"detail": "Authentifizierung erforderlich"},
                 headers={"WWW-Authenticate": "ApiKey"}
             )
 

@@ -8,8 +8,6 @@ COPY dashboard-react/package.json dashboard-react/package-lock.json ./dashboard-
 RUN cd dashboard-react && npm ci --silent
 
 COPY dashboard-react/ ./dashboard-react/
-ARG VITE_API_KEY
-ENV VITE_API_KEY=$VITE_API_KEY
 RUN cd dashboard-react && npx vite build
 
 # Mobile
@@ -53,6 +51,9 @@ COPY docker/nginx.conf /etc/nginx/nginx.conf
 # Start-Script
 COPY docker/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
+
+# Non-root User für Backend-Prozess
+RUN groupadd -r appuser && useradd -r -g appuser -d /app appuser
 
 # Volumes für persistente Daten
 VOLUME ["/app/data", "/app/uploads", "/app/backups"]
