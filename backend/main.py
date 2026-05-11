@@ -38,8 +38,28 @@ _error_log = deque(maxlen=200)          # letzte 200 Fehler
 _start_time = time.time()
 _request_counts = {"total": 0, "errors": 0, "by_method": {}, "by_status": {}, "by_path": {}}
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+from logging.handlers import RotatingFileHandler
+
 logger = logging.getLogger("greenzone")
+logger.setLevel(logging.INFO)
+_log_format = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+
+# Console-Handler (stdout)
+_console_handler = logging.StreamHandler()
+_console_handler.setFormatter(_log_format)
+logger.addHandler(_console_handler)
+
+# File-Handler mit Rotation (max 5 MB, 5 Dateien behalten)
+_log_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs")
+os.makedirs(_log_dir, exist_ok=True)
+_file_handler = RotatingFileHandler(
+    os.path.join(_log_dir, "greenzone.log"),
+    maxBytes=5 * 1024 * 1024,  # 5 MB
+    backupCount=5,
+    encoding="utf-8"
+)
+_file_handler.setFormatter(_log_format)
+logger.addHandler(_file_handler)
 
 # ─── Security: Allowed upload extensions and max size ─────────────────────────
 ALLOWED_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tiff'}
