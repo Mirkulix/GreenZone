@@ -292,18 +292,11 @@ class ApiKeyMiddleware(BaseHTTPMiddleware):
 
         path = request.url.path
 
-        # Öffentliche Endpoints durchlassen
-        if path in PUBLIC_PATHS:
-            return await call_next(request)
-        for prefix in PUBLIC_PREFIXES:
-            if path.startswith(prefix):
-                return await call_next(request)
-
         # OPTIONS (CORS Preflight) immer durchlassen
         if request.method == "OPTIONS":
             return await call_next(request)
 
-        # Globales Rate-Limiting für alle API-Endpoints
+        # Globales Rate-Limiting für ALLE Endpoints (auch öffentliche)
         client_ip = request.headers.get("X-Real-IP", request.client.host if request.client else "unknown")
         if path.startswith("/api/") and _check_global_rate_limit(client_ip, path):
             logger.warning(f"Global rate-limit erreicht für {client_ip} auf {path}")
@@ -311,6 +304,13 @@ class ApiKeyMiddleware(BaseHTTPMiddleware):
                 status_code=429,
                 content={"detail": "Zu viele Anfragen. Bitte warten Sie einen Moment."}
             )
+
+        # Öffentliche Endpoints durchlassen (nach Rate-Limiting!)
+        if path in PUBLIC_PATHS:
+            return await call_next(request)
+        for prefix in PUBLIC_PREFIXES:
+            if path.startswith(prefix):
+                return await call_next(request)
 
         # API-Key prüfen — alternativ reicht ein gültiger Auth-Token
         key = request.headers.get("X-API-Key", "")
